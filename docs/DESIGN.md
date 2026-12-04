@@ -79,6 +79,14 @@
 - 排队中：`排队第 2 位`，运行键禁用，可取消排队。
 - 超时/被中断/宿主重载：分别显示「超时（300s）」「已中断」「宿主重载中止」，历史里保留半截输出。
 
+**窄屏、键盘与只读**
+
+- 面板宽度 < 760px 时左列收成抽屉：header 出「☰」，抽屉带遮罩，选中脚本后自动收起。
+- 键盘：`Ctrl/⌘ + Enter` 运行当前脚本；`Ctrl/⌘ + K` 聚焦搜索；搜索框里 `↑/↓` 在筛选结果里移动选中，`Enter` 收起抽屉；`Esc` 依次关闭导入、抽屉、编辑面板。
+- 只读：`settings.enabled=false` 时页面顶部出「只读模式」横幅；清单、历史、输出仍可查看，运行、编辑、导入、归档、中断全部禁用，按钮给出原因。
+- 只读不等于打不开：`GET /scripts`、`/runs`、`/run?id`、`/stream` 走 `requireLoaded`（只要求插件已加载），只有写操作走 `requireReady`（检查 `enabled`），所以横幅本身能显示出来。
+- `/scripts` 的响应带 `settings.enabled` 与 `settings.form.rememberLast`，页面据此进入只读态和决定是否预填上次值。
+
 ## 4. 契约
 
 ### 4.1 脚本清单 registry.json
@@ -359,18 +367,21 @@ queued ──start──> running ──exit──────> exited
 
 读取永远不抛：缺失取默认、坏项只影响自己、数值夹回范围、热更新按 mtime。
 
+`enabled` 与 `form.rememberLast` 在每次 `GET /scripts` 时重读，页面点「重新检查」即可切换只读；`runs.*` / `stream.*` 仍按启动时生效，避免运行中悄悄改队列语义。
+
 ### 4.9 agent 工具契约
 
 | 工具 | 入参 | 出参 |
 |---|---|---|
 | `script_list` | `{ tag?, visibility? }` | `{ scripts: [{ id, name, description, params: [{name,type,required,default}], lastRun?: {status, endedAt} }] }`（不返回完整 manifest，省上下文） |
 | `script_run` | `{ scriptId, values?, wait?, maxBytes? }` | `{ runId, status, exitCode?, tail?: string }` |
-| `script_read` | `{ runId, stream?, offset?, maxBytes? }` | `{ text, nextOffset, eof, truncated }` |
+| `script_read` | `{ runId, stream?, offset?, maxBytes? }` | `{ text, nextOffset, eof, truncated, status, exitCode?, reason?, error? }` |
 | `script_describe` | `{ scriptId }` | 完整 manifest 原文（含 `command`），回答「这个脚本到底怎么跑的」 |
 
-- `script_run` 默认 `wait:false`，立刻回 `{ runId, status: 'queued' }`；`wait:true` 最多等 120s，超时仍返 runId 让 agent 自己轮询。**任何情况只回 tail**（默认 4KB，`maxBytes` 夹在 [1024, 65536]），完整输出靠 `script_read` 分页——这是 D8/D13 的落地：工具返回值必然进模型上下文，不能整段灌。
-- `script_read` 的 `offset` 是**字节偏移**，与 SSE 的 `offset` 同一套坐标；一次最多 64KB；`eof` 只表示读到当前文件末尾，不代表 run 已结束。
+- `script_run` 默认 `wait:false`，立刻回 `{ runId, status: 'queued' }`；`wait:true` 最多等 120s，超时仍返 runId 让 agent 自己轮询。**输出不回全量**：结束时只回 tail（默认 4KB，`maxBytes` 夹在 [1024, 65536]），完整输出靠 `script_read` 分页——这是 D8/D13 的落地：工具返回值必然进模型上下文，不能整段灌。
+- `script_read` 的 `offset` 是**字节偏移**，与 SSE 的 `offset` 同一套坐标；一次最多 64KB；`eof` 只表示读到当前文件末尾，不代表 run 已结束。`status` 让 agent 不必额外查 `/run` 就能判断是否还要继续读。
 - 四个工具都只对 `visibility != 'archived'` 的条目工作；`agent-only` 只挡页面，不挡工具。
+- `settings.enabled=false` 时 `script_list` / `script_describe` / `script_read` 仍可用，`script_run` / `script_add` / `script_update` 在执行前返回 `503 disabled`。
 
 ## 5. 已查证事实（DSH 0.2.3-alpha.2）
 
@@ -530,8 +541,9 @@ P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 
 | M1 | run 内核 + 路由（清单/运行/历史/详情/中断/流）+ 最小页面（无表单，参数用 JSON 编辑） | 手写 registry，页面上跑通一个真实脚本并看到流式输出 |
 | M2 | 入库与库管理：`script_add` / `script_update` 工具、工作区导入扫描、参数推断、入库体检、归档与恢复 | 会话里让 agent 写一个 `.ps1`、一句话入库，库页看到、改名改参数、页面上跑通；导入跳过 `node_modules` |
 | M3 | 参数表单（7 种类型）+ 校验 + 记住上次值 | 三个不同类型的真实脚本零手改 JSON 可跑 |
-| M4 | 历史 + 重放 + 重跑回填 + 「让 agent 看」 | 关掉宿主再打开，历史与半截输出都在 |
+| M4 | 运行页体验：窄屏抽屉、只读横幅、键盘操作 | 面板缩到手机宽度仍能选脚本/运行；`enabled=false` 时横幅与禁用态正确；`Ctrl/⌘+Enter`、`Ctrl/⌘+K`、`Esc`、`↑/↓` 可用 |
 | M5 | agent 工具补齐 `script_list` / `script_run` / `script_read` / `script_describe` | agent 能独立发现、运行、解释失败 |
+历史、重放与「重跑回填」已在 M1–M3 落地；原 M4 计划里的「让 agent 看」未纳入本轮，留待后续 agent 工具阶段。
 
 ## 11. 验收标准
 
@@ -553,6 +565,10 @@ P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 
 - [ ] 页面无 registry、脚本 cwd 失效、脚本超时、脚本退出 1，四种状态下都有可读文案且页面不白屏。
 - [ ] 拿不到 `uiWorkspace.selection` / `workspaces` 时（或被升级删掉这两个 `private` 字段后），库页仍正常渲染，排序退回「最近使用」，导入对话框退回上次目录。
 - [ ] 会话里让 agent 写一个 `.ps1` → 一句话入库 → 库页出现、能跑、能改名改参数；agent 与页面同时改同一条时，后写的拿到 409 并看到「清单已更新，请重载」。
+- [ ] agent 只拿到 `script_list` 的摘要时，能靠 `script_describe` 查到 `command`/`cwd`；`envKeys` 只给键名，不泄露值。
+- [ ] `script_run` 默认立刻返回 `queued`；`wait:true` 能等到 `exited` 并拿到 tail；超过 120 秒返回 `running` + 已有输出，run 继续。
+- [ ] `script_read` 用 `nextOffset` 从任意字节位置续读，跨页拼起来与 `.log` 原文一致；中途 `eof:true` 时 `status` 仍是 `running`。
+- [ ] 只读模式（`enabled:false`）下 list/describe/read 可用，run 返回 `503 disabled`；归档脚本对四个工具都不可见。
 - [ ] 导入扫描一个含 `node_modules` 的工作区，候选项里不出现它们的脚本；推断出的参数与 `param()` 块一一对应，认不出的一个都不生成。
 
 ## 12. 测试

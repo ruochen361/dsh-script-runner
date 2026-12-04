@@ -98,12 +98,15 @@ class FakeRes extends EventEmitter {
   }
 }
 
-async function setup() {
+async function setup(settings = null) {
   const home = await mkdtemp(path.join(tmpdir(), 'sr-home-'))
   process.env.DSH_HOME = home
   const dataDir = path.join(home, 'dsh-script-runner')
   const { mkdir } = await import('node:fs/promises')
   await mkdir(dataDir, { recursive: true })
+  if (settings) {
+    await writeFile(path.join(dataDir, 'settings.json'), JSON.stringify(settings, null, 2), 'utf8')
+  }
   await writeFile(
     path.join(dataDir, 'registry.json'),
     JSON.stringify(
@@ -180,6 +183,65 @@ test('路由: 清单、audience 过滤与问题透出', async () => {
   const agent = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=agent' })
   assert.deepEqual(agent.json.scripts.map((item) => item.id), ['hello', 'hidden-agent', 'long-run'])
   assert.ok(Array.isArray(agent.json.problems))
+  assert.equal(page.json.settings.enabled, true)
+  assert.equal(page.json.settings.form.rememberLast, true)
+})
+
+test('路由: settings.enabled=false 时只读，GET 仍可用', async () => {
+  const { routes } = await setup({ enabled: false })
+
+  const page = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=page' })
+  assert.equal(page.statusCode, 200)
+  assert.deepEqual(page.json.scripts.map((item) => item.id), ['hello', 'long-run'])
+  assert.equal(page.json.settings.enabled, false)
+
+  const missing = await call(routes, '/dsh-script-runner/run', { url: '/dsh-script-runner/run?id=r-20000101T000000-zzzz' })
+  assert.equal(missing.statusCode, 404)
+  assert.equal(missing.json.error, 'unknown_run')
+
+  const runs = await call(routes, '/dsh-script-runner/runs', { url: '/dsh-script-runner/runs?limit=5' })
+  assert.equal(runs.statusCode, 200)
+
+  const started = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'hello' }),
+  })
+  assert.equal(started.statusCode, 503)
+  assert.equal(started.json.error, 'disabled')
+
+  const saved = await call(routes, '/dsh-script-runner/scripts/save', {
+    method: 'POST',
+    url: '/dsh-script-runner/scripts/save',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ revision: 1, script: { id: 'hello' } }),
+  })
+  assert.equal(saved.statusCode, 503)
+  assert.equal(saved.json.error, 'disabled')
+
+  const killed = await call(routes, '/dsh-script-runner/kill', {
+    method: 'POST',
+    url: '/dsh-script-runner/kill',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runId: 'r-20000101T000000-zzzz' }),
+  })
+  assert.equal(killed.statusCode, 503)
+  assert.equal(killed.json.error, 'disabled')
+
+  await writeFile(path.join(process.env.DSH_HOME, 'dsh-script-runner', 'settings.json'), JSON.stringify({ enabled: true }), 'utf8')
+  const reenabled = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=page' })
+  assert.equal(reenabled.statusCode, 200)
+  assert.equal(reenabled.json.settings.enabled, true)
+
+  const killAgain = await call(routes, '/dsh-script-runner/kill', {
+    method: 'POST',
+    url: '/dsh-script-runner/kill',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runId: 'r-20000101T000000-zzzz' }),
+  })
+  assert.equal(killAgain.statusCode, 404)
+  assert.equal(killAgain.json.error, 'unknown_run')
 })
 
 test('路由: 方法、Content-Type、未知脚本、多余字段的错误码', async () => {

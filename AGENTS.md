@@ -11,7 +11,7 @@ DSH 插件：把本机脚本登记成带参数表单的按钮，人和 agent 共
 - 数据目录 `$DSH_HOME/dsh-script-runner/`（默认 `~/.dsh/dsh-script-runner/`）
 
 ```
-index.js          插件入口：6 条 HTTP 路由、SSE、script_add/script_update 工具
+index.js          插件入口：HTTP 路由、SSE、6 个 agent 工具（add/update/list/describe/run/read）
 client.js         浏览器入口：sidebar.panellist + main 两个 slot，单文件
 lib/
   argv.mjs        参数归一化、校验、argv 构造（唯一实现，不过 shell）
@@ -77,5 +77,5 @@ npm run check     # node --check index.js client.js
 | M1 | run 内核、路由、最小页面、SSE | 已完成并验收 |
 | M2 | 入库工具、导入扫描、参数推断、归档恢复 | 已完成并验收 |
 | M3 | 七种参数表单、校验、记住上次值 | 代码完成，待页面真机验收 |
-| M4 | 运行页体验：窄屏、只读横幅、键盘操作 | 未开始 |
-| M5 | `script_list` / `script_run` / `script_read` / `script_describe` | 未开始 |
+| M4 | 运行页体验：窄屏抽屉、只读横幅、键盘操作 | 代码完成，待页面真机验收 |
+| M5 | `script_list` / `script_run` / `script_read` / `script_describe` | 代码完成，待真机验收 |

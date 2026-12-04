@@ -37,6 +37,10 @@ const DATA_DIR_NAME = 'dsh-script-runner'
 const SECRET_KEY_RE = /(KEY|PASSWORD|SECRET|TOKEN)/i
 const SSE_CHUNK = 64 * 1024
 const SSE_POLL_MS = 120
+const TOOL_TAIL_DEFAULT = 4 * 1024
+const TOOL_READ_DEFAULT = 16 * 1024
+const TOOL_BYTES_MAX = 64 * 1024
+const TOOL_RUN_WAIT_MS = 120_000
 
 function dataRoot() {
   const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -75,7 +79,7 @@ function publicScript(script) {
   return {
     id: script.id,
     name: script.name,
-    description: script.description,
+    description: script.description ?? '',
     command: [...script.command],
     cwd: script.cwd,
     params: script.params,
@@ -95,15 +99,19 @@ function publicScript(script) {
 
 function sleep(ms, signal) {
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    if (!signal) return
-    const onAbort = () => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
       resolve()
     }
+    const timer = setTimeout(finish, ms)
+    const onAbort = () => finish()
+    if (!signal) return
     if (signal.aborted) {
-      clearTimeout(timer)
-      resolve()
+      finish()
       return
     }
     signal.addEventListener('abort', onAbort, { once: true })
@@ -151,6 +159,80 @@ async function readLogChunk(file, offset, maxBytes = SSE_CHUNK) {
   } finally {
     await handle.close()
   }
+}
+
+function clampByteLimit(value, fallback, min = 1024) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(Math.max(Math.floor(number), min), TOOL_BYTES_MAX)
+}
+
+/** 从文件末尾取至多 maxBytes 字节；起点落在 UTF-8 中间时丢掉半个字符。 */
+async function readTailBytes(file, maxBytes) {
+  let handle
+  try {
+    handle = await open(file, 'r')
+  } catch (error) {
+    if (error.code === 'ENOENT') return ''
+    throw error
+  }
+  try {
+    const info = await handle.stat()
+    const length = Math.min(maxBytes, info.size)
+    if (length <= 0) return ''
+    const buffer = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buffer, 0, length, info.size - length)
+    let start = 0
+    while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) start += 1
+    return buffer.subarray(start, bytesRead).toString('utf8')
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * 工具用的一页日志：offset 是字节偏移，和 SSE 同一套坐标。
+ * 日志不存在（还在排队）按空文件处理；offset 超出末尾时收敛到末尾。
+ */
+async function readRunPage(file, offset, maxBytes) {
+  let handle
+  try {
+    handle = await open(file, 'r')
+  } catch (error) {
+    if (error.code === 'ENOENT') return { text: '', nextOffset: offset, eof: true, size: 0 }
+    throw error
+  }
+  try {
+    const info = await handle.stat()
+    const start = Math.min(offset, info.size)
+    const length = Math.min(maxBytes, info.size - start)
+    if (length <= 0) return { text: '', nextOffset: start, eof: true, size: info.size }
+    const buffer = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buffer, 0, length, start)
+    const slice = cutUtf8(buffer.subarray(0, bytesRead))
+    const nextOffset = start + slice.length
+    return { text: slice.toString('utf8'), nextOffset, eof: nextOffset >= info.size, size: info.size }
+  } finally {
+    await handle.close()
+  }
+}
+
+/** 工具返回的 tail：stdout/stderr 各取末尾，合并后再按总字节数截一次。 */
+async function readRunTail(dir, maxBytes) {
+  const [stdout, stderr] = await Promise.all([
+    readTailBytes(path.join(dir, 'stdout.log'), maxBytes),
+    readTailBytes(path.join(dir, 'stderr.log'), maxBytes),
+  ])
+  const parts = []
+  if (stdout) parts.push(`[stdout]\n${stdout}`)
+  if (stderr) parts.push(`[stderr]\n${stderr}`)
+  const text = parts.join('\n\n')
+  if (!text) return ''
+  const buffer = Buffer.from(text)
+  if (buffer.length <= maxBytes) return text
+  let start = buffer.length - maxBytes
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start += 1
+  return `…\n${buffer.subarray(start).toString('utf8')}`
 }
 
 export function apply(ctx) {
@@ -228,17 +310,34 @@ export function apply(ctx) {
     manager?.shutdown('reload').catch((error) => log.warn(`[dsh-script-runner] shutdown 失败：${error.message}`))
   })
 
-  const requireReady = async () => {
+  // 只读入口：停用（settings.enabled=false）时 GET 仍要能看清单与历史，
+  // 否则页面连「为什么是只读」都显示不出来。
+  const requireLoaded = async () => {
     await bootstrap()
     if (!manager) throw new HttpError(503, 'disabled', '脚本运行器尚未就绪')
-    if (!settings.enabled) throw new HttpError(503, 'disabled', '脚本运行器已在设置中停用')
     return { settings, manager }
+  }
+
+  const requireReady = async () => {
+    const loaded = await requireLoaded()
+    if (!loaded.settings.enabled) throw new HttpError(503, 'disabled', '脚本运行器已在设置中停用')
+    return loaded
+  }
+
+  // 页面点「重新检查」时只刷新只读开关与回填开关；并发/保留策略仍按启动时生效，
+  // 避免运行中悄悄改队列语义。坏文件不动内存里的值。
+  const refreshPageSettings = async () => {
+    const loaded = await loadSettings(settingsPath)
+    if (loaded.problems?.length || !settings) return
+    settings.enabled = loaded.settings.enabled
+    settings.form = loaded.settings.form
   }
 
   const scriptsHandler = async (req, res) => {
     try {
       if (req.method !== 'GET') return methodNotAllowed(res, ['GET'])
-      await requireReady()
+      await requireLoaded()
+      await refreshPageSettings()
       const query = queryOf(req)
       const audience = query.get('audience') === 'agent' ? 'agent' : 'page'
       const archived = query.get('archived') === '1' || query.get('archived') === 'true'
@@ -258,7 +357,12 @@ export function apply(ctx) {
         })),
         errors: data.problems,
         problems: data.problems,
-        settings: { maxConcurrent: settings.runs.maxConcurrent, queueLimit: settings.runs.queueLimit },
+        settings: {
+          enabled: settings.enabled,
+          maxConcurrent: settings.runs.maxConcurrent,
+          queueLimit: settings.runs.queueLimit,
+          form: { rememberLast: settings.form.rememberLast },
+        },
       })
     } catch (error) {
       sendError(res, error)
@@ -268,7 +372,7 @@ export function apply(ctx) {
   const runDetailHandler = async (req, res) => {
     try {
       if (req.method !== 'GET') return methodNotAllowed(res, ['GET'])
-      const { manager: runs } = await requireReady()
+      const { manager: runs } = await requireLoaded()
       const id = queryOf(req).get('id')
       if (!id) throw new HttpError(400, 'invalid_params', '缺少 id')
       const meta = runs.get(id)
@@ -320,7 +424,7 @@ export function apply(ctx) {
   const runsHandler = async (req, res) => {
     try {
       if (req.method !== 'GET') return methodNotAllowed(res, ['GET'])
-      const { manager: runs } = await requireReady()
+      const { manager: runs } = await requireLoaded()
       const query = queryOf(req)
       const list = runs.list({
         limit: query.get('limit'),
@@ -424,7 +528,7 @@ export function apply(ctx) {
   const streamClients = new Set()
 
   const streamHandler = async (req, res) => {
-    const { manager: runs, settings: current } = await requireReady().catch((error) => {
+    const { manager: runs, settings: current } = await requireLoaded().catch((error) => {
       sendError(res, error)
       return { manager: null, settings: null }
     })
@@ -550,16 +654,304 @@ export function apply(ctx) {
     required: ['id', 'revision', 'script', 'warnings'],
     additionalProperties: true,
   }
+  const listOutputSchema = {
+    type: 'object',
+    properties: {
+      scripts: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            description: { type: 'string' },
+            params: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  name: { type: 'string' },
+                  type: { type: 'string' },
+                  required: { type: 'boolean' },
+                  default: {},
+                },
+                required: ['name', 'type', 'required'],
+                additionalProperties: true,
+              },
+            },
+            lastRun: {
+              type: 'object',
+              properties: {
+                status: { type: 'string' },
+                endedAt: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+              },
+              required: ['status', 'endedAt'],
+              additionalProperties: true,
+            },
+          },
+          required: ['id', 'name', 'description', 'params'],
+          additionalProperties: true,
+        },
+      },
+      problems: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: { id: { oneOf: [{ type: 'string' }, { type: 'null' }] }, message: { type: 'string' } },
+          additionalProperties: true,
+        },
+      },
+    },
+    required: ['scripts'],
+    additionalProperties: true,
+  }
+  const describeOutputSchema = {
+    type: 'object',
+    properties: { script: { type: 'object' } },
+    required: ['script'],
+    additionalProperties: true,
+  }
+  const runOutputSchema = {
+    type: 'object',
+    properties: {
+      runId: { type: 'string' },
+      status: { type: 'string' },
+      exitCode: { type: 'integer' },
+      reason: { type: 'string' },
+      error: { type: 'string' },
+      tail: { type: 'string' },
+    },
+    required: ['runId', 'status'],
+    additionalProperties: true,
+  }
+  const readOutputSchema = {
+    type: 'object',
+    properties: {
+      text: { type: 'string' },
+      nextOffset: { type: 'integer' },
+      eof: { type: 'boolean' },
+      truncated: { type: 'boolean' },
+      status: { type: 'string' },
+      exitCode: { type: 'integer' },
+      reason: { type: 'string' },
+      error: { type: 'string' },
+    },
+    required: ['text', 'nextOffset', 'eof', 'truncated', 'status'],
+    additionalProperties: true,
+  }
+  const paramSummary = (param) => ({
+    name: param.name,
+    type: param.type,
+    required: param.required === true,
+    ...(param.default !== undefined ? { default: param.default } : {}),
+  })
+  const scriptSummary = (script, latest) => ({
+    id: script.id,
+    name: script.name,
+    description: script.description ?? '',
+    params: script.params.map(paramSummary),
+    ...(latest ? { lastRun: { status: latest.status, endedAt: latest.endedAt } } : {}),
+  })
+  const findLiveScript = async (scriptId) => {
+    const data = await registry.load()
+    const script = data.scripts.find((item) => item.id === scriptId)
+    if (!script || script.archived || script.visibility === 'archived') {
+      throw new HttpError(404, 'unknown_script', `未知脚本：${scriptId}`)
+    }
+    return script
+  }
 
   ctx.inject(['tools'], (toolCtx) => {
     const disposers = []
-    const register = (definition) => {
+    const register = (definition, options = {}) => {
       try {
-        disposers.push(toolCtx.tools.register(definition, { when: () => settings?.enabled !== false }))
+        disposers.push(
+          toolCtx.tools.register(definition, {
+            when: () => options.readOnly === true || settings?.enabled !== false,
+          }),
+        )
       } catch (error) {
         log.error(`[dsh-script-runner] 注册工具 ${definition.name} 失败：${error.message}`)
       }
     }
+
+    register(
+      {
+        name: 'script_list',
+        description:
+          '列出本机脚本库中可运行的脚本，只返回 id、名称、说明、参数摘要和最近一次运行状态，不返回完整 manifest；要看 command/cwd/编码等细节用 script_describe。归档脚本不会出现。',
+        parameters: {
+          type: 'object',
+          properties: {
+            tag: { type: 'string', description: '只返回带这个标签的脚本' },
+            visibility: {
+              type: 'string',
+              enum: ['normal', 'agent-only'],
+              description: '按可见性过滤；agent-only 只挡页面，不挡工具',
+            },
+          },
+          additionalProperties: false,
+        },
+        output: { schema: listOutputSchema, render: (args, value) => textBlocks(value) },
+        timeoutMs: 30000,
+        async execute(args) {
+          const input = args ?? {}
+          if (input.tag !== undefined && typeof input.tag !== 'string') {
+            throw new HttpError(400, 'invalid_params', 'tag 必须是字符串')
+          }
+          if (input.visibility !== undefined && input.visibility !== 'normal' && input.visibility !== 'agent-only') {
+            throw new HttpError(400, 'invalid_params', 'visibility 只能是 normal 或 agent-only')
+          }
+          const { manager: runs } = await requireLoaded()
+          const data = await registry.load()
+          const scripts = data.scripts
+            .filter((script) => !script.archived && script.visibility !== 'archived')
+            .filter((script) => input.visibility === undefined || script.visibility === input.visibility)
+            .filter((script) => input.tag === undefined || script.tags.includes(input.tag))
+            .map((script) => scriptSummary(script, runs.list({ limit: 1, scriptId: script.id })[0]))
+          return { scripts, ...(data.problems.length > 0 ? { problems: data.problems } : {}) }
+        },
+      },
+      { readOnly: true },
+    )
+
+    register(
+      {
+        name: 'script_describe',
+        description:
+          '返回一个脚本的完整可执行信息：command、cwd、参数、编码、超时、标签、来源和 env 键名，用来回答「这个脚本到底怎么跑的」。env 的值不会返回。',
+        parameters: {
+          type: 'object',
+          properties: { scriptId: { type: 'string', description: '脚本 id' } },
+          required: ['scriptId'],
+          additionalProperties: false,
+        },
+        output: { schema: describeOutputSchema, render: (args, value) => textBlocks(value) },
+        timeoutMs: 30000,
+        async execute(args) {
+          const input = args ?? {}
+          if (typeof input.scriptId !== 'string' || !input.scriptId) {
+            throw new HttpError(400, 'invalid_script', 'scriptId 不能为空')
+          }
+          await requireLoaded()
+          const script = await findLiveScript(input.scriptId)
+          return { script: publicScript(script) }
+        },
+      },
+      { readOnly: true },
+    )
+
+    register(
+      {
+        name: 'script_run',
+        description:
+          '运行一个已入库脚本。默认立即返回 runId；wait:true 时最多等 120 秒，超时会返回当前状态和已有输出，运行本身继续。输出不回全量：结束时只回 tail（默认 4KB，最大 64KB），完整输出用 script_read 按字节偏移分页读。',
+        parameters: {
+          type: 'object',
+          properties: {
+            scriptId: { type: 'string', description: '脚本 id' },
+            values: { type: 'object', description: '参数值对象；省略时用默认值和上次成功值' },
+            wait: { type: 'boolean', description: 'true 等待结束（最多 120 秒）；默认 false 立即返回' },
+            maxBytes: { type: 'integer', description: 'tail 的字节上限，默认 4096，夹在 1024..65536' },
+          },
+          required: ['scriptId'],
+          additionalProperties: false,
+        },
+        output: { schema: runOutputSchema, render: (args, value) => textBlocks(value) },
+        timeoutMs: 135000,
+        async execute(args, exec) {
+          const input = args ?? {}
+          if (typeof input.scriptId !== 'string' || !input.scriptId) {
+            throw new HttpError(400, 'invalid_script', 'scriptId 不能为空')
+          }
+          if (input.values !== undefined && (!input.values || typeof input.values !== 'object' || Array.isArray(input.values))) {
+            throw new HttpError(400, 'invalid_params', 'values 必须是 JSON 对象')
+          }
+          const wait = input.wait === true
+          const maxBytes = clampByteLimit(input.maxBytes, TOOL_TAIL_DEFAULT)
+          const { manager: runs } = await requireReady()
+          const script = await findLiveScript(input.scriptId)
+          const lastStore = await readLastValues()
+          const lastValues = lastStore.scripts?.[script.id]?.values ?? null
+          const { values, errors } = resolveValues(script, input.values ?? {}, { lastValues })
+          if (errors.length > 0) {
+            const detail = errors.map((item) => `${item.name}: ${item.message}`).join('；')
+            throw new HttpError(400, 'invalid_params', `参数校验失败：${detail}`, errors)
+          }
+          const argv = buildArgv(script, values)
+          const effective = { ...script, env: cleanEnv(script.env) }
+          const meta = await runs.create({ script: effective, argv, values })
+          const result = { runId: meta.runId, status: meta.status }
+          if (!wait) return result
+          const deadline = Date.now() + TOOL_RUN_WAIT_MS
+          let current = meta
+          while (!isTerminal(current.status) && Date.now() < deadline) {
+            await sleep(100, exec?.signal)
+            if (exec?.signal?.aborted) break
+            current = runs.get(meta.runId) ?? current
+          }
+          result.status = current.status
+          if (Number.isInteger(current.exitCode)) result.exitCode = current.exitCode
+          if (current.reason) result.reason = current.reason
+          if (current.error) result.error = current.error
+          const tail = await readRunTail(runs.runDir(meta.runId), maxBytes)
+          if (tail) result.tail = tail
+          return result
+        },
+      },
+    )
+
+    register(
+      {
+        name: 'script_read',
+        description:
+          '按字节偏移读取一次运行的 stdout 或 stderr 日志；返回文本、下一偏移、当前文件是否读完和运行状态。eof 只表示读到当前文件末尾，不代表 run 已结束。',
+        parameters: {
+          type: 'object',
+          properties: {
+            runId: { type: 'string', description: '运行 id' },
+            stream: { type: 'string', enum: ['stdout', 'stderr'], description: '默认 stdout' },
+            offset: { type: 'integer', description: '字节偏移，默认 0；用上次返回的 nextOffset 继续' },
+            maxBytes: { type: 'integer', description: '一次最多读取的字节数，默认 16384，最大 65536' },
+          },
+          required: ['runId'],
+          additionalProperties: false,
+        },
+        output: { schema: readOutputSchema, render: (args, value) => textBlocks(value) },
+        timeoutMs: 30000,
+        async execute(args) {
+          const input = args ?? {}
+          if (typeof input.runId !== 'string' || !input.runId) {
+            throw new HttpError(400, 'invalid_params', 'runId 不能为空')
+          }
+          const stream = input.stream ?? 'stdout'
+          if (stream !== 'stdout' && stream !== 'stderr') {
+            throw new HttpError(400, 'invalid_params', 'stream 只能是 stdout 或 stderr')
+          }
+          const offset = input.offset === undefined ? 0 : Number(input.offset)
+          if (!Number.isInteger(offset) || offset < 0) {
+            throw new HttpError(400, 'invalid_params', 'offset 必须是非负整数')
+          }
+          const maxBytes = clampByteLimit(input.maxBytes, TOOL_READ_DEFAULT, 4)
+          const { manager: runs } = await requireLoaded()
+          const meta = runs.get(input.runId)
+          if (!meta) throw new HttpError(404, 'unknown_run', `未知运行记录：${input.runId}`)
+          const page = await readRunPage(path.join(runs.runDir(input.runId), `${stream}.log`), offset, maxBytes)
+          const result = {
+            text: page.text,
+            nextOffset: page.nextOffset,
+            eof: page.eof,
+            truncated: meta.truncated === true,
+            status: meta.status,
+          }
+          if (Number.isInteger(meta.exitCode)) result.exitCode = meta.exitCode
+          if (meta.reason) result.reason = meta.reason
+          if (meta.error) result.error = meta.error
+          return result
+        },
+      },
+      { readOnly: true },
+    )
 
     register({
       name: 'script_add',

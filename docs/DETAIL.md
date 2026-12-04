@@ -101,6 +101,18 @@ dsh-script-runner/
 - 输出面板把 stdout / stderr 按到达顺序拼接，stderr 标红；运行中按钮变成「中断」。
 - 下方：该脚本的运行历史；点一条可以重放当时的输出，「填入」把当时的参数填回表单但不执行。
 - 运行成功（`exited` 且退出码 0）后，这次的值写进 `last-values.json`，下次打开表单预填；`settings.form.rememberLast: false` 可关。
+- 键盘：`Ctrl/⌘ + Enter` 运行，`Ctrl/⌘ + K` 聚焦搜索，搜索框里 `↑/↓` 选脚本、`Enter` 打开；`Esc` 依次关闭导入、抽屉、编辑面板。
+- 窄屏（面板宽度 < 760px）：左列收成「☰」抽屉，选中脚本后自动收起；表单、输出、历史按单列排。
+- `settings.json` 的 `enabled: false` 时页面只读：顶部显示「只读模式」横幅，清单、历史、输出仍可查看，运行/编辑/导入/归档/中断按钮禁用；改回 `true` 后点横幅里的「重新检查」即可恢复，无需重启。
+
+## Agent 工具
+
+- `script_list`：只给摘要（id、名称、说明、参数、最近一次运行），不返回 command，省上下文。
+- `script_describe`：给完整 manifest；`envKeys` 是键名列表，不返回值。
+- `script_run`：默认立即返回 `runId`，`wait: true` 最多等 120 秒；只回 tail（默认 4KB，最大 64KB），完整输出用 `script_read`。
+- `script_read`：`offset` 是字节偏移，用返回的 `nextOffset` 续读；`eof` 只表示当前文件读完，`status` 才是运行状态。
+- 归档脚本对四个工具都不可见；`agent-only` 只挡页面，不挡工具。
+- `enabled: false` 时只有 list/describe/read 可用，run/add/update 返回 503。
 
 ## 编码
 

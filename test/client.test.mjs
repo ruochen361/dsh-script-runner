@@ -76,6 +76,63 @@ test('表单: 日期只接受真实存在的日期与时间', () => {
   assert.equal(isDateText('2026-12-04T24:00'), false)
 })
 
+test('运行页: 窄屏断点与只读判定', () => {
+  const { isNarrowWidth, isReadOnly } = mod.__test
+  assert.equal(isNarrowWidth(759), true)
+  assert.equal(isNarrowWidth(760), false)
+  assert.equal(isNarrowWidth(1200), false)
+  assert.equal(isNarrowWidth(0), false)
+  assert.equal(isNarrowWidth(undefined), false)
+  assert.equal(isReadOnly({ enabled: false }), true)
+  assert.equal(isReadOnly({ enabled: true }), false)
+  assert.equal(isReadOnly(null), false)
+})
+
+test('运行页: 键盘快捷键识别', () => {
+  const { isRunShortcut, isSearchShortcut, runShortcutLabel } = mod.__test
+  assert.equal(isRunShortcut({ ctrlKey: true, key: 'Enter' }), true)
+  assert.equal(isRunShortcut({ metaKey: true, key: 'Enter' }), true)
+  assert.equal(isRunShortcut({ ctrlKey: true, altKey: true, key: 'Enter' }), false)
+  assert.equal(isRunShortcut({ key: 'Enter' }), false)
+  assert.equal(isRunShortcut({ ctrlKey: true, key: 'k' }), false)
+
+  assert.equal(isSearchShortcut({ ctrlKey: true, key: 'k' }), true)
+  assert.equal(isSearchShortcut({ metaKey: true, key: 'K' }), true)
+  assert.equal(isSearchShortcut({ ctrlKey: true, shiftKey: true, key: 'k' }), true)
+  assert.equal(isSearchShortcut({ ctrlKey: true, altKey: true, key: 'k' }), false)
+  assert.equal(isSearchShortcut({ key: 'k' }), false)
+
+  assert.equal(runShortcutLabel(true), '⌘ + Enter')
+  assert.equal(runShortcutLabel(false), 'Ctrl + Enter')
+})
+
+test('运行页: 方向键在筛选结果里移动选中，越界停在端点', () => {
+  const { stepSelection } = mod.__test
+  const ids = ['a', 'b', 'c']
+  assert.equal(stepSelection([], 'a', 1), 'a')
+  assert.equal(stepSelection(ids, 'a', 1), 'b')
+  assert.equal(stepSelection(ids, 'c', 1), 'c')
+  assert.equal(stepSelection(ids, 'a', -1), 'a')
+  assert.equal(stepSelection(ids, '', 1), 'a')
+  assert.equal(stepSelection(ids, '', -1), 'c')
+  assert.equal(stepSelection(ids, 'gone', 1), 'a')
+  assert.equal(stepSelection(ids, 'gone', -1), 'c')
+})
+
+test('运行页: 输入法组合态与搜索 Enter 选中', () => {
+  const { isComposingEvent, selectionOnEnter } = mod.__test
+  assert.equal(isComposingEvent(null), false)
+  assert.equal(isComposingEvent({ isComposing: true, key: 'Enter' }), true)
+  assert.equal(isComposingEvent({ keyCode: 229, key: 'Enter' }), true)
+  assert.equal(isComposingEvent({ isComposing: false, keyCode: 13, key: 'Enter' }), false)
+
+  const ids = ['a', 'b', 'c']
+  assert.equal(selectionOnEnter([], 'a'), 'a')
+  assert.equal(selectionOnEnter(ids, 'b'), 'b')
+  assert.equal(selectionOnEnter(ids, ''), 'a')
+  assert.equal(selectionOnEnter(ids, 'gone'), 'a')
+})
+
 test('表单: 模块暴露 slot 注册与测试钩子', () => {
   assert.deepEqual(mod.inject, ['slots'])
   assert.equal(typeof mod.apply, 'function')

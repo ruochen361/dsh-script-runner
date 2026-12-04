@@ -21,8 +21,10 @@ dsh plugin --profile web add dsh-script-runner
 打开侧栏「脚本」：
 
 1. 选脚本，表单按参数类型生成（`string` / `text` / `number` / `switch` / `enum` / `date` / `path`）
-2. 点「运行」，输出逐行出现，运行中可中断
+2. 点「运行」，输出逐行出现，运行中可中断；`Ctrl/⌘ + Enter` 也能运行
 3. 历史条目可重放，也可把当时的参数填回表单
+4. 面板变窄时左列收成抽屉：`Ctrl/⌘ + K` 聚焦搜索，`↑/↓` 选脚本，`Enter` 打开，`Esc` 关闭；`Esc` 也会关掉导入/编辑面板
+5. `settings.json` 里 `enabled: false` 时页面只读：清单、历史和输出仍可查看，运行、编辑、导入、归档停用
 
 参数也可以手写进 `~/.dsh/dsh-script-runner/registry.json`：
 
@@ -59,6 +61,12 @@ dsh plugin --profile web add dsh-script-runner
 
 - `script_add`：按 `name` + `path`（或 `argv`）入库，按扩展名补解释器并推断参数
 - `script_update`：改名、换脚本、改参数、归档
+- `script_list`：只返回 id、名称、说明、参数摘要和最近一次运行状态
+- `script_describe`：返回完整 manifest（含 `command`、`cwd`、编码、超时），env 只给键名
+- `script_run`：默认立即返回 `runId`；`wait:true` 最多等 120 秒，结束时只回 tail（默认 4KB）
+- `script_read`：按字节偏移分页读 stdout/stderr，用 `nextOffset` 续读
+
+`settings.enabled=false` 时只保留 `script_list` / `script_describe` / `script_read`，运行与写库工具不可用。
 
 ## 编码
 

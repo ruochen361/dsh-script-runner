@@ -16,8 +16,16 @@ window.__ModuleLoader__.load({
     const API = '/dsh-script-runner'
     const MAX_OUTPUT_CHARS = 400000
     const IMPORT_DIR_KEY = 'dsh-script-runner.import-dir'
+    const NARROW_WIDTH = 760
 
     const mono = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
+    const isMacPlatform = (() => {
+      try {
+        return typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(`${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`)
+      } catch {
+        return false
+      }
+    })()
 
     const S = {
       root: {
@@ -34,6 +42,7 @@ window.__ModuleLoader__.load({
       header: {
         display: 'flex',
         alignItems: 'center',
+        flexWrap: 'wrap',
         gap: 8,
         padding: '10px 14px',
         borderBottom: '1px solid rgba(127,127,127,0.18)',
@@ -41,7 +50,7 @@ window.__ModuleLoader__.load({
       },
       title: { fontSize: 14, fontWeight: 600, marginRight: 4 },
       grow: { flex: 1, minWidth: 0 },
-      body: { flex: '1 1 auto', minHeight: 0, display: 'flex' },
+      body: { flex: '1 1 auto', minHeight: 0, display: 'flex', position: 'relative' },
       sidebar: {
         width: 232,
         flex: '0 0 auto',
@@ -121,7 +130,7 @@ window.__ModuleLoader__.load({
         outline: 'none',
       },
       row: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' },
-      formGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 10, marginTop: 4 },
+      formGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(250px, 100%), 1fr))', gap: 10, marginTop: 4 },
       fieldBlock: { display: 'flex', flexDirection: 'column', gap: 3, minWidth: 0 },
       fieldHead: { display: 'flex', alignItems: 'baseline', gap: 6, fontSize: 12 },
       requiredMark: { color: 'var(--dsw-alias-danger, #c62828)' },
@@ -145,7 +154,7 @@ window.__ModuleLoader__.load({
         lineHeight: 1.5,
       },
       checkboxRow: { display: 'flex', alignItems: 'center', gap: 6, padding: '4px 0', cursor: 'pointer' },
-      grid2: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginTop: 8 },
+      grid2: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(200px, 100%), 1fr))', gap: 10, marginTop: 8 },
       button: {
         padding: '5px 12px',
         borderRadius: 6,
@@ -231,6 +240,30 @@ window.__ModuleLoader__.load({
       candidate: { display: 'flex', gap: 8, padding: '6px 4px', borderBottom: '1px solid rgba(127,127,127,0.08)', alignItems: 'flex-start' },
       candidatePath: { fontFamily: mono, fontSize: 10.5, opacity: 0.55, wordBreak: 'break-all' },
       warn: { fontSize: 11, color: 'var(--dsw-alias-warning, #a06a00)' },
+      readonlyBanner: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        flexWrap: 'wrap',
+        margin: '8px 14px 0',
+        padding: '7px 10px',
+        borderRadius: 6,
+        border: '1px solid rgba(186,132,0,0.45)',
+        background: 'rgba(186,132,0,0.10)',
+        color: 'var(--dsw-alias-warning, #8a5a00)',
+        fontSize: 12,
+        lineHeight: 1.5,
+      },
+      backdrop: { position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.35)', zIndex: 30 },
+      kbd: {
+        fontFamily: mono,
+        fontSize: 10,
+        opacity: 0.6,
+        marginLeft: 6,
+        padding: '0 4px',
+        border: '1px solid rgba(127,127,127,0.35)',
+        borderRadius: 4,
+      },
     }
 
     function Icon(props) {
@@ -312,6 +345,49 @@ window.__ModuleLoader__.load({
       if (source === 'import') return '导入'
       if (source === 'page' || source === 'manual') return '手写'
       return '未知'
+    }
+
+    function isNarrowWidth(width) {
+      return typeof width === 'number' && Number.isFinite(width) && width > 0 && width < NARROW_WIDTH
+    }
+
+    function isReadOnly(settings) {
+      return Boolean(settings) && settings.enabled === false
+    }
+
+    function hasCommandModifier(event) {
+      return Boolean(event) && (event.ctrlKey === true || event.metaKey === true) && event.altKey !== true
+    }
+
+    function isRunShortcut(event) {
+      return hasCommandModifier(event) && event.key === 'Enter'
+    }
+
+    function isSearchShortcut(event) {
+      return hasCommandModifier(event) && typeof event.key === 'string' && event.key.toLowerCase() === 'k'
+    }
+
+    function stepSelection(ids, currentId, delta) {
+      if (!Array.isArray(ids) || ids.length === 0) return currentId ?? ''
+      const index = ids.indexOf(currentId)
+      if (index < 0) return delta > 0 ? ids[0] : ids[ids.length - 1]
+      const next = index + delta
+      if (next < 0 || next >= ids.length) return currentId
+      return ids[next]
+    }
+
+    function selectionOnEnter(ids, currentId) {
+      if (!Array.isArray(ids) || ids.length === 0) return currentId ?? ''
+      return ids.includes(currentId) ? currentId : ids[0]
+    }
+
+    // IME 上屏候选时浏览器也会派发 Enter/Escape，不能把这些键当成页面操作。
+    function isComposingEvent(event) {
+      return Boolean(event) && (event.isComposing === true || event.keyCode === 229)
+    }
+
+    function runShortcutLabel(isMac) {
+      return isMac ? '⌘ + Enter' : 'Ctrl + Enter'
     }
 
     function isBlankValue(value) {
@@ -588,7 +664,7 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         const onKey = (event) => {
-          if (event.key === 'Escape') onClose()
+          if (event.key === 'Escape' && !isComposingEvent(event)) onClose()
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
@@ -676,7 +752,7 @@ window.__ModuleLoader__.load({
                 placeholder: '要扫描的目录，例如 F:\\projects\\demo',
                 value: dir,
                 onChange: (event) => setDir(event.target.value),
-                onKeyDown: (event) => event.key === 'Enter' && scan(),
+                onKeyDown: (event) => event.key === 'Enter' && !isComposingEvent(event) && scan(),
               }),
               h(
                 'select',
@@ -730,7 +806,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 单个参数控件：7 种类型各走各的分支，值统一由父组件按参数名收集。 */
-    function ParamField({ param, value, error, onChange }) {
+    function ParamField({ param, value, error, onChange, disabled = false }) {
       const label = param.label || param.name
       const placeHint = param.flag || (param.position !== undefined ? `位置 ${param.position}` : '')
       const head = h(
@@ -747,7 +823,7 @@ window.__ModuleLoader__.load({
         control = h(
           'label',
           { style: S.checkboxRow },
-          h('input', { type: 'checkbox', checked: value === true, onChange: (event) => onChange(event.target.checked) }),
+          h('input', { type: 'checkbox', checked: value === true, disabled, onChange: (event) => onChange(event.target.checked) }),
           h('span', { style: S.fieldHint }, value === true ? '是' : '否'),
         )
       } else if (param.type === 'enum') {
@@ -756,13 +832,14 @@ window.__ModuleLoader__.load({
         else if (isBlankValue(value)) options.unshift(h('option', { key: '', value: '' }, '请选择'))
         control = h(
           'select',
-          { style: S.field, value: isBlankValue(value) ? '' : String(value), onChange: (event) => onChange(event.target.value) },
+          { style: S.field, value: isBlankValue(value) ? '' : String(value), disabled, onChange: (event) => onChange(event.target.value) },
           options,
         )
       } else if (param.type === 'text') {
         control = h('textarea', {
           style: { ...S.textarea, minHeight: 56 },
           spellCheck: false,
+          disabled,
           value: isBlankValue(value) ? '' : String(value),
           maxLength: param.maxLength ?? 65536,
           placeholder: param.placeholder || '',
@@ -774,6 +851,7 @@ window.__ModuleLoader__.load({
           value: isBlankValue(value) ? '' : String(value),
           placeholder: param.placeholder || '',
           spellCheck: false,
+          disabled,
           onChange: (event) => onChange(event.target.value),
         }
         if (param.type === 'number') {
@@ -823,9 +901,18 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = useState(false)
       const [saving, setSaving] = useState(false)
       const [importOpen, setImportOpen] = useState(false)
+      const [enabled, setEnabled] = useState(true)
+      const [narrow, setNarrow] = useState(false)
+      const [drawerOpen, setDrawerOpen] = useState(false)
       const abortRef = useRef(null)
       const outputRef = useRef(null)
       const stickRef = useRef(true)
+      const rootRef = useRef(null)
+      const searchRef = useRef(null)
+      const sidebarRef = useRef(null)
+      const triggerRef = useRef(null)
+      const drawerWasOpenRef = useRef(false)
+      const startingRef = useRef(false)
 
       const selected = useMemo(() => scripts.find((script) => script.id === selectedId) ?? null, [scripts, selectedId])
 
@@ -836,6 +923,7 @@ window.__ModuleLoader__.load({
           setScripts(data.scripts ?? [])
           setRevision(data.revision ?? 0)
           setErrors(data.errors ?? data.problems ?? [])
+          setEnabled(!isReadOnly(data.settings))
           setRememberLast(data.settings?.form?.rememberLast !== false)
           setSelectedId((current) => {
             if (current && (data.scripts ?? []).some((script) => script.id === current)) return current
@@ -843,6 +931,7 @@ window.__ModuleLoader__.load({
           })
           setError('')
         } catch (failure) {
+          if (failure?.code === 'disabled') setEnabled(false)
           setError(errorText(failure))
         } finally {
           setLoading(false)
@@ -852,6 +941,48 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         loadScripts(showArchived)
       }, [loadScripts, showArchived])
+
+      useEffect(() => {
+        const node = rootRef.current
+        if (!node) return undefined
+        const update = () => setNarrow(isNarrowWidth(node.clientWidth))
+        update()
+        if (typeof ResizeObserver === 'undefined') {
+          if (typeof window === 'undefined') return undefined
+          window.addEventListener('resize', update)
+          return () => window.removeEventListener('resize', update)
+        }
+        const observer = new ResizeObserver(update)
+        observer.observe(node)
+        return () => observer.disconnect()
+      }, [])
+
+      useEffect(() => {
+        if (!narrow) setDrawerOpen(false)
+      }, [narrow])
+
+      useEffect(() => {
+        if (!narrow) {
+          drawerWasOpenRef.current = false
+          return undefined
+        }
+        if (drawerOpen) {
+          drawerWasOpenRef.current = true
+          const timer = setTimeout(() => searchRef.current?.focus(), 0)
+          return () => clearTimeout(timer)
+        }
+        if (drawerWasOpenRef.current) {
+          drawerWasOpenRef.current = false
+          if (!importOpen) triggerRef.current?.focus()
+        }
+        return undefined
+      }, [drawerOpen, importOpen, narrow])
+
+      useEffect(() => {
+        if (enabled) return
+        setEditing(false)
+        setImportOpen(false)
+      }, [enabled])
 
       useEffect(() => {
         setEditing(false)
@@ -943,6 +1074,10 @@ window.__ModuleLoader__.load({
 
       const saveEdit = useCallback(
         async (script) => {
+          if (!enabled) {
+            setError('只读模式：脚本运行器已在设置中停用。')
+            return
+          }
           setSaving(true)
           setError('')
           try {
@@ -956,11 +1091,15 @@ window.__ModuleLoader__.load({
             setSaving(false)
           }
         },
-        [applySaved, handleWriteError, loadScripts, revision, showArchived],
+        [applySaved, enabled, handleWriteError, loadScripts, revision, showArchived],
       )
 
       const archiveSelected = useCallback(async () => {
         if (!selected) return
+        if (!enabled) {
+          setError('只读模式：脚本运行器已在设置中停用。')
+          return
+        }
         if (!window.confirm(`归档「${selected.name}」？归档后不再出现在运行列表，可随时恢复。`)) return
         setError('')
         try {
@@ -971,10 +1110,14 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           await handleWriteError(failure)
         }
-      }, [handleWriteError, loadScripts, revision, selected, showArchived])
+      }, [enabled, handleWriteError, loadScripts, revision, selected, showArchived])
 
       const restoreSelected = useCallback(async () => {
         if (!selected) return
+        if (!enabled) {
+          setError('只读模式：脚本运行器已在设置中停用。')
+          return
+        }
         setError('')
         try {
           const data = await postJson('/scripts/restore', { revision, id: selected.id })
@@ -984,9 +1127,13 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           await handleWriteError(failure)
         }
-      }, [handleWriteError, loadScripts, revision, selected, showArchived])
+      }, [enabled, handleWriteError, loadScripts, revision, selected, showArchived])
 
       const startRun = useCallback(async () => {
+        if (!enabled) {
+          setError('只读模式：脚本运行器已在设置中停用。')
+          return
+        }
         if (!selected) return
         const issues = validateValues(selected, values)
         const names = Object.keys(issues)
@@ -994,6 +1141,9 @@ window.__ModuleLoader__.load({
           setError(`还有 ${names.length} 个参数需要修正：${names.join('、')}`)
           return
         }
+        // 键盘长按会连续触发 keydown；在后端返回 runId 前用 ref 挡住重复提交。
+        if (startingRef.current) return
+        startingRef.current = true
         setBusy(true)
         setError('')
         setOutput([])
@@ -1008,10 +1158,16 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setBusy(false)
           setError(errorText(failure))
+        } finally {
+          startingRef.current = false
         }
-      }, [selected, values, watch])
+      }, [enabled, selected, values, watch])
 
       const killRun = useCallback(async () => {
+        if (!enabled) {
+          setError('只读模式：脚本运行器已在设置中停用。')
+          return
+        }
         if (!run?.runId) return
         try {
           const data = await postJson('/kill', { runId: run.runId })
@@ -1019,7 +1175,7 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setError(errorText(failure))
         }
-      }, [run?.runId])
+      }, [enabled, run?.runId])
 
       const replay = useCallback(
         async (historyRun) => {
@@ -1049,6 +1205,127 @@ window.__ModuleLoader__.load({
         return scripts.filter((script) => `${script.name} ${script.id} ${script.cwd} ${(script.tags ?? []).join(' ')}`.toLowerCase().includes(keyword))
       }, [scripts, filter])
 
+      const openImport = useCallback(() => {
+        if (!enabled) {
+          setError('只读模式：脚本运行器已在设置中停用。')
+          return
+        }
+        if (narrow) setDrawerOpen(false)
+        setImportOpen(true)
+      }, [enabled, narrow])
+
+      const selectScript = useCallback(
+        (id) => {
+          setSelectedId(id)
+          if (narrow) setDrawerOpen(false)
+        },
+        [narrow],
+      )
+
+      const toggleDrawer = () => {
+        setDrawerOpen((open) => !open)
+      }
+
+      const onDrawerKeyDown = useCallback((event) => {
+        if (event.key !== 'Tab' || !narrow || !drawerOpen) return
+        const node = sidebarRef.current
+        if (!node) return
+        const focusables = Array.from(
+          node.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'),
+        ).filter((item) => item.getClientRects().length > 0)
+        if (focusables.length === 0) return
+        const index = focusables.indexOf(document.activeElement)
+        if (event.shiftKey) {
+          if (index <= 0) {
+            event.preventDefault()
+            focusables[focusables.length - 1].focus()
+          }
+        } else if (index < 0 || index === focusables.length - 1) {
+          event.preventDefault()
+          focusables[0].focus()
+        }
+      }, [drawerOpen, narrow])
+
+      const onSearchKeyDown = (event) => {
+        if (isComposingEvent(event)) return
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault()
+          const ids = filtered.map((script) => script.id)
+          setSelectedId((current) => stepSelection(ids, current, event.key === 'ArrowDown' ? 1 : -1))
+          return
+        }
+        if (event.key === 'Enter' && narrow && filtered.length > 0) {
+          event.preventDefault()
+          const ids = filtered.map((script) => script.id)
+          setSelectedId((current) => selectionOnEnter(ids, current))
+          setDrawerOpen(false)
+        }
+      }
+
+      useEffect(() => {
+        if (typeof window === 'undefined') return undefined
+        const onKeyDown = (event) => {
+          if (isComposingEvent(event)) return
+          if (event.key === 'Tab' && narrow && drawerOpen) {
+            onDrawerKeyDown(event)
+            return
+          }
+          if (isSearchShortcut(event)) {
+            if (importOpen) return
+            event.preventDefault()
+            if (narrow) {
+              setDrawerOpen(true)
+              if (drawerOpen) searchRef.current?.focus()
+            } else {
+              searchRef.current?.focus()
+            }
+            return
+          }
+          if (isRunShortcut(event)) {
+            if (!enabled || isActive || !selected || editing || importOpen) return
+            event.preventDefault()
+            startRun()
+            return
+          }
+          if (event.key !== 'Escape') return
+          if (importOpen) {
+            event.preventDefault()
+            setImportOpen(false)
+          } else if (narrow && drawerOpen) {
+            event.preventDefault()
+            setDrawerOpen(false)
+          } else if (editing) {
+            event.preventDefault()
+            setEditing(false)
+          }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [drawerOpen, editing, enabled, importOpen, isActive, narrow, onDrawerKeyDown, selected, startRun])
+
+      const headerStyle = narrow ? { ...S.header, padding: '8px 10px', gap: 6 } : S.header
+      const formGridStyle = narrow ? { ...S.formGrid, gridTemplateColumns: '1fr' } : S.formGrid
+      const formStyle = narrow ? { ...S.form, padding: '8px 10px', maxHeight: '42vh', overflowY: 'auto' } : S.form
+      const scriptHeadStyle = narrow ? { ...S.scriptHead, padding: '10px 10px 6px' } : S.scriptHead
+      const outputStyle = narrow ? { ...S.output, padding: '8px 10px 12px' } : S.output
+      const outputHeadStyle = narrow ? { ...S.outputHead, padding: '6px 10px', flexWrap: 'wrap', rowGap: 2 } : S.outputHead
+      const historyWrapStyle = narrow ? { ...S.historyWrap, maxHeight: 132 } : S.historyWrap
+      const historyHeadStyle = narrow ? { ...S.historyHead, padding: '6px 10px' } : S.historyHead
+      const sidebarStyle = narrow
+        ? {
+            ...S.sidebar,
+            position: 'absolute',
+            top: 0,
+            bottom: 0,
+            left: 0,
+            width: 'min(300px, 88%)',
+            zIndex: 40,
+            background: 'var(--dsw-alias-bg-layer-2, #fff)',
+            boxShadow: '0 12px 40px rgba(0,0,0,0.3)',
+            ...(drawerOpen ? null : { display: 'none' }),
+          }
+        : S.sidebar
+
       useEffect(() => {
         const node = outputRef.current
         if (!node) return
@@ -1061,24 +1338,66 @@ window.__ModuleLoader__.load({
         stickRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 48
       }
 
+      const syncBackgroundInert = useCallback(
+        (node) => {
+          if (node) node.inert = Boolean(narrow && drawerOpen)
+        },
+        [drawerOpen, narrow],
+      )
+
       return h(
         'div',
-        { style: S.root },
+        { ref: rootRef, style: S.root },
         h(
           'div',
-          { style: S.header },
+          { style: headerStyle },
+          narrow
+            ? h(
+                'button',
+                {
+                  ref: triggerRef,
+                  type: 'button',
+                  style: { ...S.button, ...S.smallButton },
+                  onClick: toggleDrawer,
+                  'aria-label': '脚本列表',
+                  'aria-expanded': drawerOpen ? 'true' : 'false',
+                  'aria-controls': 'script-runner-sidebar',
+                  title: `脚本列表（${isMacPlatform ? '⌘' : 'Ctrl'} + K）`,
+                },
+                '☰',
+              )
+            : null,
           h(Icon, { size: 16 }),
           h('div', { style: S.title }, '脚本'),
           h('div', { style: S.grow }),
-          h('span', { style: S.hint }, loading ? '加载中…' : `${scripts.length} 个脚本 · revision ${revision}`),
-          h('button', { type: 'button', style: S.button, onClick: () => setImportOpen(true) }, '从工作区导入'),
+          narrow ? null : h('span', { style: S.hint }, loading ? '加载中…' : `${scripts.length} 个脚本 · revision ${revision}`),
+          h(
+            'button',
+            {
+              type: 'button',
+              style: { ...S.button, ...(enabled ? null : S.disabled) },
+              disabled: !enabled,
+              onClick: openImport,
+              title: enabled ? '' : '只读模式：不能导入',
+            },
+            narrow ? '导入' : '从工作区导入',
+          ),
           h('button', { type: 'button', style: { ...S.button, ...(loading ? S.disabled : null) }, disabled: loading, onClick: () => loadScripts(showArchived) }, '刷新'),
         ),
-        error ? h('div', { style: S.error }, error) : null,
+        enabled
+          ? null
+          : h(
+              'div',
+              { style: S.readonlyBanner, role: 'status', ref: syncBackgroundInert },
+              h('strong', null, '只读模式'),
+              h('span', null, 'settings.json 的 enabled=false，运行、编辑、导入、归档都已停用；仍可查看清单与历史输出。'),
+              h('button', { type: 'button', style: { ...S.button, ...S.smallButton, marginLeft: 'auto' }, onClick: () => loadScripts(showArchived) }, '重新检查'),
+            ),
+        error ? h('div', { style: S.error, ref: syncBackgroundInert }, error) : null,
         notices.length > 0
           ? h(
               'div',
-              { style: S.notice },
+              { style: S.notice, ref: syncBackgroundInert },
               notices.join('\n'),
               h('div', { style: { marginTop: 4 } }, h('button', { type: 'button', style: { ...S.button, ...S.smallButton }, onClick: () => setNotices([]) }, '知道了')),
             )
@@ -1086,26 +1405,60 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: S.body },
+          narrow && drawerOpen
+            ? h('div', { style: S.backdrop, onClick: () => setDrawerOpen(false), 'aria-hidden': 'true' })
+            : null,
           h(
             'div',
-            { style: S.sidebar },
+            {
+              id: 'script-runner-sidebar',
+              ref: sidebarRef,
+              style: sidebarStyle,
+              ...(narrow && drawerOpen ? { role: 'dialog', 'aria-modal': 'true', 'aria-label': '脚本列表' } : null),
+            },
             h('input', {
+              ref: searchRef,
               style: S.search,
               placeholder: '搜索名称 / 路径 / 标签',
               value: filter,
               onChange: (event) => setFilter(event.target.value),
+              onKeyDown: onSearchKeyDown,
             }),
             h(
               'div',
               { style: S.filterRow },
               h(
                 'span',
-                { style: { ...S.filterTab, ...(showArchived ? null : S.filterTabActive) }, onClick: () => setShowArchived(false) },
+                {
+                  style: { ...S.filterTab, ...(showArchived ? null : S.filterTabActive) },
+                  onClick: () => setShowArchived(false),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      setShowArchived(false)
+                    }
+                  },
+                  role: 'button',
+                  tabIndex: 0,
+                  'aria-pressed': showArchived ? 'false' : 'true',
+                },
                 '在用的',
               ),
               h(
                 'span',
-                { style: { ...S.filterTab, ...(showArchived ? S.filterTabActive : null) }, onClick: () => setShowArchived(true) },
+                {
+                  style: { ...S.filterTab, ...(showArchived ? S.filterTabActive : null) },
+                  onClick: () => setShowArchived(true),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      setShowArchived(true)
+                    }
+                  },
+                  role: 'button',
+                  tabIndex: 0,
+                  'aria-pressed': showArchived ? 'true' : 'false',
+                },
                 '已归档',
               ),
             ),
@@ -1120,7 +1473,16 @@ window.__ModuleLoader__.load({
                       {
                         key: script.id,
                         style: { ...S.scriptItem, ...(script.id === selectedId ? S.scriptItemActive : null) },
-                        onClick: () => setSelectedId(script.id),
+                        onClick: () => selectScript(script.id),
+                        onKeyDown: (event) => {
+                          if (event.key === 'Enter' || event.key === ' ') {
+                            event.preventDefault()
+                            selectScript(script.id)
+                          }
+                        },
+                        role: 'button',
+                        tabIndex: 0,
+                        'aria-current': script.id === selectedId ? 'true' : undefined,
                         title: script.cwd,
                       },
                       h('div', { style: S.scriptName }, script.name),
@@ -1131,11 +1493,11 @@ window.__ModuleLoader__.load({
           ),
           h(
             'div',
-            { style: S.main },
+            { style: S.main, ref: syncBackgroundInert },
             selected
               ? h(
                   'div',
-                  { style: S.scriptHead },
+                  { style: scriptHeadStyle },
                   h(
                     'div',
                     { style: S.scriptTitle },
@@ -1144,9 +1506,41 @@ window.__ModuleLoader__.load({
                     h('span', { style: { ...S.pill, ...S.pillAccent } }, sourceLabel(selected.source)),
                     h('div', { style: S.grow }),
                     selected.archived
-                      ? h('button', { type: 'button', style: S.button, onClick: restoreSelected }, '恢复')
-                      : h('button', { type: 'button', style: S.button, onClick: () => setEditing((value) => !value) }, editing ? '收起编辑' : '编辑'),
-                    selected.archived ? null : h('button', { type: 'button', style: { ...S.button, ...S.danger }, onClick: archiveSelected }, '归档'),
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            style: { ...S.button, ...(enabled ? null : S.disabled) },
+                            disabled: !enabled,
+                            title: enabled ? '' : '只读模式：不能恢复',
+                            onClick: restoreSelected,
+                          },
+                          '恢复',
+                        )
+                      : h(
+                          'button',
+                          {
+                            type: 'button',
+                            style: { ...S.button, ...(enabled ? null : S.disabled) },
+                            disabled: !enabled,
+                            title: enabled ? '' : '只读模式：不能编辑',
+                            onClick: () => setEditing((value) => !value),
+                          },
+                          editing ? '收起编辑' : '编辑',
+                        ),
+                    selected.archived
+                      ? null
+                      : h(
+                          'button',
+                          {
+                            type: 'button',
+                            style: { ...S.button, ...S.danger, ...(enabled ? null : S.disabled) },
+                            disabled: !enabled,
+                            title: enabled ? '' : '只读模式：不能归档',
+                            onClick: archiveSelected,
+                          },
+                          '归档',
+                        ),
                   ),
                   selected.description ? h('div', { style: S.desc }, selected.description) : null,
                   h('div', { style: S.cmd, title: `${selected.command?.[0] ?? ''}` }, `${selected.command?.join(' ') ?? ''}  ·  ${selected.cwd}`),
@@ -1161,7 +1555,7 @@ window.__ModuleLoader__.load({
                   { style: S.split },
                   h(
                     'div',
-                    { style: S.form },
+                    { style: formStyle },
                     h(
                       'div',
                       { style: S.formHead },
@@ -1172,7 +1566,9 @@ window.__ModuleLoader__.load({
                         'button',
                         {
                           type: 'button',
-                          style: S.button,
+                          style: { ...S.button, ...(enabled ? null : S.disabled) },
+                          disabled: !enabled,
+                          title: enabled ? '' : '只读模式：不能修改参数',
                           onClick: () => setValues(initialValues(selected, rememberLast)),
                         },
                         '重置为默认',
@@ -1184,13 +1580,14 @@ window.__ModuleLoader__.load({
                     (selected.params ?? []).length > 0
                       ? h(
                           'div',
-                          { style: S.formGrid },
+                          { style: formGridStyle },
                           (selected.params ?? []).map((param) =>
                             h(ParamField, {
                               key: param.name,
                               param,
                               value: values[param.name],
                               error: issues[param.name],
+                              disabled: !enabled,
                               onChange: (next) => setValues((current) => ({ ...current, [param.name]: next })),
                             }),
                           ),
@@ -1203,13 +1600,29 @@ window.__ModuleLoader__.load({
                         'button',
                         {
                           type: 'button',
-                          style: { ...S.button, ...S.primary, ...(isActive || issueCount > 0 ? S.disabled : null) },
-                          disabled: isActive || issueCount > 0,
+                          style: { ...S.button, ...S.primary, ...(!enabled || isActive || issueCount > 0 ? S.disabled : null) },
+                          disabled: !enabled || isActive || issueCount > 0,
+                          title: !enabled ? '只读模式：不能运行' : `运行（${runShortcutLabel(isMacPlatform)}）`,
                           onClick: startRun,
                         },
                         isActive ? '运行中…' : '运行',
+                        enabled && !isActive
+                          ? h('span', { key: 'kbd', style: S.kbd }, isMacPlatform ? '⌘↵' : 'Ctrl↵')
+                          : null,
                       ),
-                      isActive ? h('button', { type: 'button', style: { ...S.button, ...S.danger }, onClick: killRun }, '中断') : null,
+                      isActive
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              style: { ...S.button, ...S.danger, ...(enabled ? null : S.disabled) },
+                              disabled: !enabled,
+                              title: enabled ? '' : '只读模式：不能中断',
+                              onClick: killRun,
+                            },
+                            '中断',
+                          )
+                        : null,
                       h('div', { style: S.grow }),
                       active?.runId ? h('span', { style: S.hint, title: active.runId }, statusLabel(active)) : null,
                       active?.durationMs ? h('span', { style: S.hint }, formatDuration(active.durationMs)) : null,
@@ -1220,7 +1633,7 @@ window.__ModuleLoader__.load({
                     { style: S.outputWrap },
                     h(
                       'div',
-                      { style: S.outputHead },
+                      { style: outputHeadStyle },
                       h('span', null, '输出'),
                       h('div', { style: S.grow }),
                       active?.bytes ? h('span', null, `stdout ${active.bytes.stdout ?? 0} B · stderr ${active.bytes.stderr ?? 0} B`) : null,
@@ -1228,7 +1641,7 @@ window.__ModuleLoader__.load({
                     ),
                     h(
                       'pre',
-                      { ref: outputRef, style: S.output, onScroll: onOutputScroll },
+                      { ref: outputRef, style: outputStyle, onScroll: onOutputScroll },
                       output.length === 0
                         ? h('span', { style: { opacity: 0.45 } }, isActive ? '等待输出…' : '尚未运行。')
                         : output.map((entry, index) =>
@@ -1238,10 +1651,10 @@ window.__ModuleLoader__.load({
                   ),
                   h(
                     'div',
-                    { style: S.historyWrap },
+                    { style: historyWrapStyle },
                     h(
                       'div',
-                      { style: S.historyHead },
+                      { style: historyHeadStyle },
                       h('span', null, '历史'),
                       h('div', { style: S.grow }),
                       h('button', { type: 'button', style: { ...S.button, padding: '2px 8px' }, onClick: () => loadHistory(selected.id) }, '刷新'),
@@ -1258,6 +1671,14 @@ window.__ModuleLoader__.load({
                                 key: item.runId,
                                 style: { ...S.historyItem, ...(item.runId === activeRunId ? S.scriptItemActive : null) },
                                 onClick: () => replay(item),
+                                onKeyDown: (event) => {
+                                  if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) {
+                                    event.preventDefault()
+                                    replay(item)
+                                  }
+                                },
+                                role: 'button',
+                                tabIndex: 0,
                                 title: (item.argv ?? []).join(' '),
                               },
                               h('span', { style: { opacity: 0.6, flex: '0 0 auto' } }, formatTime(item.startedAt || item.queuedAt)),
@@ -1295,7 +1716,7 @@ window.__ModuleLoader__.load({
               `registry.json 有 ${errors.length} 个问题：\n${errors.map((problem) => `· ${problem.id ?? ''} ${problem.message}`).join('\n')}`,
             )
           : null,
-        importOpen
+        importOpen && enabled
           ? h(ImportDialog, {
               revision,
               onClose: () => setImportOpen(false),
@@ -1315,7 +1736,23 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
-      __test: { initialValues, validateValues, collectValues, isDateText, appendOutput, statusLabel, formatDuration },
+      __test: {
+        initialValues,
+        validateValues,
+        collectValues,
+        isDateText,
+        isNarrowWidth,
+        isReadOnly,
+        isRunShortcut,
+        isSearchShortcut,
+        stepSelection,
+        selectionOnEnter,
+        isComposingEvent,
+        runShortcutLabel,
+        appendOutput,
+        statusLabel,
+        formatDuration,
+      },
       apply(ctx) {
         ctx.slots.inject('sidebar.panellist', () =>
           ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 20, label: '脚本' }, Icon),
