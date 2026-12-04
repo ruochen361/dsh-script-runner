@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Scripts",
+    "description": "Register local scripts as parameterised buttons: run, watch live output, replay history.",
+    "detail": "docs/DETAIL.md"
+  }
+}

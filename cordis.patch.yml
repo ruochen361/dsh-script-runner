@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-script-runner
+      name: 'dsh-script-runner'
+      config:
+        # 数据目录固定为 $DSH_HOME/dsh-script-runner，M1 不开放设置页。
+        enabled: true

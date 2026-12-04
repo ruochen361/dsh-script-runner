@@ -1,0 +1,172 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { RunManager, isTerminal } from '../lib/runs.mjs'
+import { normalizeSettings } from '../lib/settings.mjs'
+
+function spawnReal(spec) {
+  const child = spawn(spec.argv[0], spec.argv.slice(1), {
+    cwd: spec.cwd,
+    env: { ...process.env, ...spec.env },
+    windowsHide: true,
+  })
+  return {
+    stdout: child.stdout,
+    stderr: child.stderr,
+    done: new Promise((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', (exitCode, signal) => resolve({ exitCode, signal }))
+    }),
+    terminate: () => {
+      try {
+        child.kill()
+      } catch {
+        // 已经退出。
+      }
+    },
+  }
+}
+
+async function makeManager(overrides = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'sr-runs-'))
+  const { settings } = normalizeSettings(overrides)
+  const manager = new RunManager({
+    dir: path.join(root, 'runs'),
+    settings,
+    spawn: spawnReal,
+    log: { info() {}, warn() {}, error() {} },
+  })
+  await manager.ready
+  return { manager, root }
+}
+
+function scriptFor(code, extra = {}) {
+  return {
+    id: 'test-script',
+    name: '测试脚本',
+    command: [process.execPath, '-e', code],
+    cwd: process.cwd(),
+    params: [],
+    env: {},
+    encoding: 'auto',
+    timeoutMs: 15000,
+    ...extra,
+  }
+}
+
+async function waitTerminal(manager, runId, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const meta = manager.get(runId)
+    if (meta && isTerminal(meta.status)) return meta
+    if (Date.now() > deadline) throw new Error(`等待 ${runId} 结束超时，当前 ${meta?.status}`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+
+test('runs: 正常退出、argv 透传、日志落盘', async () => {
+  const { manager } = await makeManager()
+  const script = scriptFor('console.log(JSON.stringify(process.argv.slice(1))); console.error("E")')
+  const argv = [...script.command, 'a b', '中文']
+  const created = await manager.create({ script, argv, values: { x: 1 } })
+  assert.equal(created.status, 'queued')
+  const meta = await waitTerminal(manager, created.runId)
+  assert.equal(meta.status, 'exited')
+  assert.equal(meta.exitCode, 0)
+  assert.deepEqual(JSON.parse((await readFile(path.join(manager.dir, created.runId, 'stdout.log'), 'utf8')).trim()), ['a b', '中文'])
+  assert.equal((await readFile(path.join(manager.dir, created.runId, 'stderr.log'), 'utf8')).trim(), 'E')
+  assert.equal(manager.list({ limit: 5 }).length, 1)
+})
+
+test('runs: auto 编码把 GBK 字节转成 UTF-8 日志', async () => {
+  const { manager } = await makeManager()
+  const script = scriptFor('process.stdout.write(Buffer.from([0xd6,0xd0,0xce,0xc4]))')
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  const meta = await waitTerminal(manager, runId)
+  assert.equal(meta.status, 'exited')
+  assert.equal(await readFile(path.join(manager.dir, runId, 'stdout.log'), 'utf8'), '中文')
+})
+
+test('runs: 手动 kill 记 killed/manual', async () => {
+  const { manager } = await makeManager()
+  const script = scriptFor('console.log("start"); setInterval(() => {}, 1000)')
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  const deadline = Date.now() + 5000
+  while (manager.get(runId).status !== 'running' && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10))
+  await manager.kill(runId)
+  const meta = await waitTerminal(manager, runId)
+  assert.equal(meta.status, 'killed')
+  assert.equal(meta.reason, 'manual')
+})
+
+test('runs: 超时记 killed/timeout', async () => {
+  const { manager } = await makeManager()
+  const script = scriptFor('setTimeout(() => {}, 5000)', { timeoutMs: 200 })
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  const meta = await waitTerminal(manager, runId)
+  assert.equal(meta.status, 'killed')
+  assert.equal(meta.reason, 'timeout')
+})
+
+test('runs: 队列满返回 429，排队项可取消', async () => {
+  const { manager } = await makeManager({ runs: { maxConcurrent: 1, queueLimit: 1 } })
+  const long = scriptFor('setInterval(() => {}, 1000)')
+  const first = await manager.create({ script: long, argv: long.command, values: {} })
+  const second = await manager.create({ script: long, argv: long.command, values: {} })
+  assert.equal(second.status, 'queued')
+  await assert.rejects(
+    () => manager.create({ script: long, argv: long.command, values: {} }),
+    (error) => error.code === 'too_many_runs' && error.status === 429,
+  )
+  const cancelled = await manager.kill(second.runId)
+  assert.equal(cancelled.status, 'killed')
+  assert.equal(cancelled.reason, 'cancel')
+  await manager.kill(first.runId)
+  await waitTerminal(manager, first.runId)
+})
+
+test('runs: cwd 不存在记 failed/bad-cwd', async () => {
+  const { manager } = await makeManager()
+  const script = scriptFor('console.log(1)', { cwd: path.join(manager.dir, 'nope') })
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  const meta = await waitTerminal(manager, runId)
+  assert.equal(meta.status, 'failed')
+  assert.equal(meta.reason, 'bad-cwd')
+})
+
+test('runs: 重启后残留 running 变 failed/orphaned', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sr-orphan-'))
+  const runsDir = path.join(root, 'runs')
+  const runId = 'r-20260101T000000-abcd'
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  await mkdir(path.join(runsDir, runId), { recursive: true })
+  await writeFile(
+    path.join(runsDir, runId, 'meta.json'),
+    JSON.stringify({
+      runId,
+      scriptId: 'x',
+      scriptName: 'x',
+      argv: ['node'],
+      cwd: process.cwd(),
+      status: 'running',
+      queuedAt: '2026-01-01T00:00:00.000Z',
+      startedAt: '2026-01-01T00:00:01.000Z',
+      bytes: { stdout: 0, stderr: 0 },
+    }),
+    'utf8',
+  )
+  const { settings } = normalizeSettings({})
+  const manager = new RunManager({
+    dir: runsDir,
+    settings,
+    spawn: spawnReal,
+    log: { info() {}, warn() {}, error() {} },
+  })
+  await manager.ready
+  const recovered = manager.get(runId)
+  assert.equal(recovered.status, 'failed')
+  assert.equal(recovered.reason, 'orphaned')
+})

@@ -1,0 +1,281 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { spawn } from 'node:child_process'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
+function spawnReal(spec) {
+  const child = spawn(spec.argv[0], spec.argv.slice(1), {
+    cwd: spec.cwd,
+    env: { ...process.env, ...spec.env },
+    windowsHide: true,
+  })
+  return {
+    stdout: child.stdout,
+    stderr: child.stderr,
+    done: new Promise((resolve, reject) => {
+      child.on('error', reject)
+      child.on('close', (exitCode, signal) => resolve({ exitCode, signal }))
+    }),
+    terminate: () => {
+      try {
+        child.kill()
+      } catch {
+        // 已经退出。
+      }
+    },
+  }
+}
+
+function makeReq({ method = 'GET', url = '/', headers = {}, body = null } = {}) {
+  const emitter = new EventEmitter()
+  let scheduled = false
+  const req = {
+    method,
+    url,
+    headers,
+    on: (event, listener) => {
+      emitter.on(event, listener)
+      // 请求体只等 handler 挂上 end 监听后再发，避免测试里事件早于读取。
+      if (event === 'end' && body !== null && !scheduled) {
+        scheduled = true
+        setTimeout(() => {
+          emitter.emit('data', Buffer.from(body))
+          emitter.emit('end')
+        }, 0)
+      }
+      return req
+    },
+    off: emitter.off.bind(emitter),
+  }
+  return req
+}
+
+class FakeRes extends EventEmitter {
+  constructor() {
+    super()
+    this.statusCode = 0
+    this.headers = {}
+    this.chunks = []
+    this.headersSent = false
+    this.writableEnded = false
+  }
+
+  setHeader(name, value) {
+    this.headers[String(name).toLowerCase()] = value
+  }
+
+  writeHead(status, headers = {}) {
+    this.statusCode = status
+    for (const [name, value] of Object.entries(headers)) this.setHeader(name, value)
+    this.headersSent = true
+  }
+
+  flushHeaders() {}
+
+  write(chunk) {
+    if (this.writableEnded) return false
+    this.chunks.push(Buffer.from(chunk))
+    return true
+  }
+
+  end(chunk) {
+    if (chunk !== undefined) this.write(chunk)
+    if (this.writableEnded) return
+    this.writableEnded = true
+    this.emit('finish')
+    this.emit('close')
+  }
+
+  get text() {
+    return Buffer.concat(this.chunks).toString('utf8')
+  }
+
+  get json() {
+    return JSON.parse(this.text)
+  }
+}
+
+async function setup() {
+  const home = await mkdtemp(path.join(tmpdir(), 'sr-home-'))
+  process.env.DSH_HOME = home
+  const dataDir = path.join(home, 'dsh-script-runner')
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(dataDir, { recursive: true })
+  await writeFile(
+    path.join(dataDir, 'registry.json'),
+    JSON.stringify(
+      {
+        version: 1,
+        revision: 1,
+        scripts: [
+          {
+            id: 'hello',
+            name: 'Hello',
+            command: [process.execPath, '-e', "console.log('hello'); setTimeout(() => console.error('bye'), 30)"],
+            cwd: process.cwd(),
+          },
+          {
+            id: 'hidden-agent',
+            name: 'Agent only',
+            command: [process.execPath, '-e', 'console.log(1)'],
+            cwd: process.cwd(),
+            visibility: 'agent-only',
+          },
+          {
+            id: 'long-run',
+            name: 'Long',
+            command: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
+            cwd: process.cwd(),
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  )
+
+  const routes = new Map()
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {} },
+    get(name) {
+      return name === 'subprocess' ? { spawn: spawnReal } : undefined
+    },
+    effect() {},
+    inject(_deps, callback) {
+      callback({
+        webServer: {
+          register(route) {
+            if (routes.has(route.path)) throw new Error(`dup ${route.path}`)
+            routes.set(route.path, route)
+            return () => routes.delete(route.path)
+          },
+        },
+      })
+    },
+  }
+  const { apply } = await import('../index.js')
+  apply(ctx)
+  return { routes, dataDir, home }
+}
+
+async function call(routes, pathname, options = {}) {
+  const route = routes.get(pathname)
+  assert.ok(route, `缺少路由 ${pathname}`)
+  const res = new FakeRes()
+  const req = makeReq(options)
+  await route.handler(req, res)
+  return res
+}
+
+test('路由: 清单、audience 过滤与问题透出', async () => {
+  const { routes } = await setup()
+  const page = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=page' })
+  assert.equal(page.statusCode, 200)
+  assert.deepEqual(page.json.scripts.map((item) => item.id), ['hello', 'long-run'])
+  assert.equal(page.json.scripts[0].lastValues, null)
+  const agent = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=agent' })
+  assert.deepEqual(agent.json.scripts.map((item) => item.id), ['hello', 'hidden-agent', 'long-run'])
+  assert.ok(Array.isArray(agent.json.problems))
+})
+
+test('路由: 方法、Content-Type、未知脚本、多余字段的错误码', async () => {
+  const { routes } = await setup()
+  const wrongMethod = await call(routes, '/dsh-script-runner/scripts', { method: 'POST' })
+  assert.equal(wrongMethod.statusCode, 405)
+  assert.equal(wrongMethod.headers.allow, 'GET')
+
+  const wrongType = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'text/plain' },
+    body: '{}',
+  })
+  assert.equal(wrongType.statusCode, 415)
+  assert.equal(wrongType.json.error, 'unsupported_media_type')
+
+  const unknown = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'nope' }),
+  })
+  assert.equal(unknown.statusCode, 404)
+  assert.equal(unknown.json.error, 'unknown_script')
+
+  const extra = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'hello', command: ['rm', '-rf'] }),
+  })
+  assert.equal(extra.statusCode, 400)
+  assert.equal(extra.json.error, 'invalid_params')
+
+  const badValues = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'hello', values: [] }),
+  })
+  assert.equal(badValues.statusCode, 400)
+})
+
+test('路由: 运行、详情、SSE 与结束帧', async () => {
+  const { routes } = await setup()
+  const started = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'hello' }),
+  })
+  assert.equal(started.statusCode, 202)
+  const { runId } = started.json
+  assert.match(runId, /^r-\d{8}T\d{6}-[a-z0-9]{4}$/)
+
+  const streamed = await call(routes, '/dsh-script-runner/stream', {
+    url: `/dsh-script-runner/stream?runId=${runId}&from=0`,
+  })
+  assert.equal(streamed.statusCode, 200)
+  assert.match(streamed.headers['content-type'], /^text\/event-stream/)
+  assert.equal(streamed.headers['content-encoding'], undefined)
+  assert.match(streamed.text, /event: status/)
+  assert.match(streamed.text, /event: text/)
+  assert.match(streamed.text, /hello/)
+  assert.match(streamed.text, /event: end/)
+
+  const detail = await call(routes, '/dsh-script-runner/run', { url: `/dsh-script-runner/run?id=${runId}` })
+  assert.equal(detail.statusCode, 200)
+  assert.equal(detail.json.run.status, 'exited')
+  assert.equal(detail.json.run.exitCode, 0)
+
+  const list = await call(routes, '/dsh-script-runner/runs', { url: '/dsh-script-runner/runs?limit=5&scriptId=hello' })
+  assert.equal(list.statusCode, 200)
+  assert.equal(list.json.runs[0].runId, runId)
+})
+
+test('路由: 运行中 kill 后 SSE 收到 end', async () => {
+  const { routes } = await setup()
+  const started = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'long-run' }),
+  })
+  const { runId } = started.json
+  const killed = await call(routes, '/dsh-script-runner/kill', {
+    method: 'POST',
+    url: '/dsh-script-runner/kill',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runId }),
+  })
+  assert.equal(killed.statusCode, 200)
+  assert.equal(killed.json.run.reason, 'manual')
+
+  const streamed = await call(routes, '/dsh-script-runner/stream', { url: `/dsh-script-runner/stream?runId=${runId}` })
+  assert.match(streamed.text, /"status":"killed"/)
+  assert.match(streamed.text, /event: end/)
+})

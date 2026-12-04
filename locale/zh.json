@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "脚本",
+    "description": "把本机脚本登记成带参数的按钮：运行、实时输出、可回放的历史。",
+    "detail": "docs/DETAIL.md"
+  }
+}

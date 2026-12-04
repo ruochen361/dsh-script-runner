@@ -1,0 +1,84 @@
+# dsh-script-runner
+
+把本机脚本变成带参数表单的按钮：填参数 → 运行 → 实时看输出 → 留下可回放的运行记录。人和 agent 共用同一个 runner。
+
+- 参数在宿主侧校验，只进 `argv`，永远不过 shell
+- 输出按编码判定后逐段流式返回，支持断线重连与历史重放
+- 登记、改参数、归档、工作区导入都能在页面完成，也能用 `script_add` / `script_update` 工具
+
+设计文档见 [`docs/DESIGN.md`](docs/DESIGN.md)，安装位置与数据目录见 [`docs/DETAIL.md`](docs/DETAIL.md)。
+
+## 安装
+
+```bash
+dsh plugin --profile web add dsh-script-runner
+```
+
+插件会从 npm 安装到 profile。
+
+## 使用
+
+打开侧栏「脚本」：
+
+1. 选脚本，表单按参数类型生成（`string` / `text` / `number` / `switch` / `enum` / `date` / `path`）
+2. 点「运行」，输出逐行出现，运行中可中断
+3. 历史条目可重放，也可把当时的参数填回表单
+
+参数也可以手写进 `~/.dsh/dsh-script-runner/registry.json`：
+
+```json
+{
+  "version": 1,
+  "revision": 1,
+  "scripts": [
+    {
+      "id": "web-build",
+      "name": "构建本站",
+      "command": ["pnpm", "run", "build"],
+      "cwd": "D:\\work\\site",
+      "params": [{ "name": "mode", "type": "enum", "values": ["dev", "prod"], "default": "dev", "position": 0 }]
+    }
+  ]
+}
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | `^[a-z0-9][a-z0-9-]{1,48}$`，历史与 URL 都用它 |
+| `command` | argv 数组，第一项是可执行文件，不过 shell |
+| `cwd` | 绝对路径；不存在时运行记 `failed/bad-cwd` |
+| `env` | 叠加在清洗后的宿主环境上（`DSH_*` 与 `*KEY*` / `*PASSWORD*` / `*SECRET*` / `*TOKEN*` 会被剥掉） |
+| `encoding` | `auto`（默认）/ `utf8` / `gbk` / `big5` |
+| `timeoutMs` | 默认 300000，夹在 `[1000, 3600000]` |
+
+参数键：`name`、`type`、`flag`、`position`、`required`、`default`、`values`。空值会被跳过；`switch` 只在 true 时输出 flag。
+
+> 参数追加在 `command` 后。`node -e "<code>"` 会把参数当成 Node 自己的选项，需要参数时请用脚本文件。
+
+## Agent 工具
+
+- `script_add`：按 `name` + `path`（或 `argv`）入库，按扩展名补解释器并推断参数
+- `script_update`：改名、换脚本、改参数、归档
+
+## 编码
+
+`auto` 先放行 ASCII，遇到首个非 ASCII 字节时严格试 UTF-8，失败转 GBK；显式 `encoding` 跳过判定。
+
+- PowerShell：建议开头加 `[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)`
+- Python：设 `PYTHONIOENCODING=utf-8`、`PYTHONUTF8=1`
+- Node / 多数 CLI：UTF-8，无需配置
+
+## 开发
+
+```powershell
+npm test        # 参数、编码、清单、运行生命周期、HTTP、推断、写入、工具、表单
+npm run check   # node --check index.js / client.js
+```
+
+测试会启动真实子进程，在 DSH 沙箱里需要完整访问权限。
+
+## 已知限制
+
+- Windows Store 版 `pwsh` 是 `WindowsApps` 别名，DSH 子进程环境可能解析不到；入库时会提示，可改用 `powershell.exe` 或 MSI 版 PowerShell 7
+- 浏览器拿不到本机真实路径，`path` 类型只能手填
+- 同时最多跑 2 个，队列 8 个

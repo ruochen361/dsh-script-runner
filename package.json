@@ -1,0 +1,57 @@
+{
+  "name": "dsh-script-runner",
+  "version": "0.1.0",
+  "description": "Register local scripts as buttons: parameters, live output, replayable run history — shared by you and the agent.",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "lib",
+    "locale/*.json",
+    "docs/DETAIL.md",
+    "README.md",
+    "icon.svg",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "script-runner",
+    "automation"
+  ],
+  "engines": {
+    "dsh": ">=0.2.3-alpha.2 <0.3.0",
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/argv.test.mjs test/utf8.test.mjs test/registry.test.mjs test/settings.test.mjs test/runs.test.mjs test/routes.test.mjs test/infer.test.mjs test/catalog.test.mjs test/import.test.mjs test/tools.test.mjs test/client.test.mjs",
+    "check": "node --check index.js && node --check client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "license": "MIT"
+}
