@@ -74,6 +74,64 @@ test('写入: 页面保存可改名改参数，推断标记被确认', async () 
   await rm(root, { recursive: true, force: true })
 })
 
+test('写入: 页面保存不能改命令/环境，也不能新建脚本', async () => {
+  const { root, catalog } = await setup()
+  const added = await catalog.addFromAgent({ name: 'Hello', path: path.join(root, 'hello.ps1') })
+  const original = { command: added.script.command, env: added.script.env }
+  const saved = await catalog.save({
+    revision: added.revision,
+    script: {
+      ...added.script,
+      name: '改名',
+      command: [process.execPath, '-e', 'console.log("hacked")'],
+      env: { HACKED: '1' },
+      visibility: 'agent-only',
+    },
+  })
+  assert.equal(saved.script.name, '改名')
+  assert.deepEqual(saved.script.command, original.command)
+  assert.deepEqual(saved.script.env, original.env)
+  assert.equal(saved.script.visibility, 'normal')
+  await assert.rejects(
+    () => catalog.save({ revision: saved.revision, script: { id: 'not-there', name: 'x' } }),
+    (error) => error.code === 'unknown_script' && error.status === 404,
+  )
+  await rm(root, { recursive: true, force: true })
+})
+
+test('写入: 页面保存不会让归档脚本复活', async () => {
+  const { root, catalog } = await setup()
+  const added = await catalog.addFromAgent({ name: 'Hello', path: path.join(root, 'hello.ps1') })
+  const archived = await catalog.archive({ revision: added.revision, id: added.script.id })
+  const saved = await catalog.save({
+    revision: archived.revision,
+    script: { id: added.script.id, visibility: 'normal', name: '改名' },
+  })
+  assert.equal(saved.script.visibility, 'archived')
+  assert.equal(saved.script.archived, true)
+  assert.equal(saved.script.archivedAt, archived.script.archivedAt)
+  await rm(root, { recursive: true, force: true })
+})
+
+test('写入: 改 path 保留 agent-only 与 archived 状态', async () => {
+  const { root, catalog } = await setup()
+  const other = path.join(root, 'other.ps1')
+  await writeFile(other, 'param([string]$Target = "x")\nWrite-Output $Target\n')
+  const added = await catalog.addFromAgent({ name: 'Hello', path: path.join(root, 'hello.ps1'), visibility: 'agent-only' })
+  assert.equal(added.script.visibility, 'agent-only')
+
+  const updated = await catalog.update({ id: added.script.id, patch: { path: other } })
+  assert.equal(updated.script.visibility, 'agent-only')
+  assert.equal(updated.script.archived, false)
+
+  const archived = await catalog.archive({ revision: updated.revision, id: added.script.id })
+  const again = await catalog.update({ id: added.script.id, patch: { path: other } })
+  assert.equal(again.script.visibility, 'archived')
+  assert.equal(again.script.archived, true)
+  assert.equal(again.script.archivedAt, archived.script.archivedAt)
+  await rm(root, { recursive: true, force: true })
+})
+
 test('写入: 显式 id 撞车返 id_taken，未知 id 更新返 404', async () => {
   const { root, catalog } = await setup()
   await catalog.addFromAgent({ name: 'Hello', path: path.join(root, 'hello.ps1'), id: 'fixed' })

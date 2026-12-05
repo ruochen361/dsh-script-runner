@@ -26,6 +26,8 @@ dsh plugin --profile web add dsh-script-runner
 4. 面板变窄时左列收成抽屉：`Ctrl/⌘ + K` 聚焦搜索，`↑/↓` 选脚本，`Enter` 打开，`Esc` 关闭；`Esc` 也会关掉导入/编辑面板
 5. `settings.json` 里 `enabled: false` 时页面只读：清单、历史和输出仍可查看，运行、编辑、导入、归档停用
 
+> 页面保存只改元数据与参数（`cwd` 可改）；`command`/`env` 不能从页面改，换脚本请用 `script_add` / `script_update`。工作区导入需要 `/import/scan` 返回的 `scanId`（10 分钟内有效），只接受那次扫描结果里的路径。
+
 参数也可以手写进 `~/.dsh/dsh-script-runner/registry.json`：
 
 ```json

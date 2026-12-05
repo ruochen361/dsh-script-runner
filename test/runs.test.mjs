@@ -67,6 +67,39 @@ async function waitTerminal(manager, runId, timeoutMs = 15000) {
   }
 }
 
+test('runs: prune 按总量淘汰时不重复计入已选 victims', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sr-runs-prune-'))
+  const { settings } = normalizeSettings({})
+  // 创建阶段放宽限制，避免 complete 里的自动 prune 先把旧 run 清掉。
+  settings.runs.keep = 100
+  settings.runs.maxTotalMB = 1024
+  const manager = new RunManager({
+    dir: path.join(root, 'runs'),
+    settings,
+    spawn: spawnReal,
+    log: { info() {}, warn() {}, error() {} },
+  })
+  await manager.ready
+
+  const ids = []
+  for (let index = 0; index < 4; index += 1) {
+    const script = scriptFor(`console.log(${index})`)
+    const created = await manager.create({ script, argv: script.command, values: {} })
+    await waitTerminal(manager, created.runId)
+    ids.push(created.runId)
+  }
+  for (const id of ids) {
+    const meta = manager.get(id)
+    assert.ok(meta, `run 被提前清理：${id}`)
+    meta.bytes = { stdout: 400 * 1024, stderr: 0 }
+  }
+  settings.runs.keep = 2
+  settings.runs.maxTotalMB = 1
+
+  await manager.prune()
+  assert.deepEqual([...manager.order].sort(), ids.slice(2).sort())
+})
+
 test('runs: 正常退出、argv 透传、日志落盘', async () => {
   const { manager } = await makeManager()
   const script = scriptFor('console.log(JSON.stringify(process.argv.slice(1))); console.error("E")')

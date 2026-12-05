@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { spawn } from 'node:child_process'
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -340,4 +340,47 @@ test('路由: 运行中 kill 后 SSE 收到 end', async () => {
   const streamed = await call(routes, '/dsh-script-runner/stream', { url: `/dsh-script-runner/stream?runId=${runId}` })
   assert.match(streamed.text, /"status":"killed"/)
   assert.match(streamed.text, /event: end/)
+})
+
+test('路由: 导入只接受本次扫描出现过的路径', async () => {
+  const { routes } = await setup()
+  const dir = await mkdtemp(path.join(tmpdir(), 'sr-import-route-'))
+  await writeFile(path.join(dir, 'greet.py'), 'print(1)')
+  const headers = { 'content-type': 'application/json' }
+  const add = (body) =>
+    call(routes, '/dsh-script-runner/import/add', {
+      method: 'POST',
+      url: '/dsh-script-runner/import/add',
+      headers,
+      body: JSON.stringify(body),
+    })
+
+  const scanned = await call(routes, '/dsh-script-runner/import/scan', {
+    method: 'POST',
+    url: '/dsh-script-runner/import/scan',
+    headers,
+    body: JSON.stringify({ dir, depth: 1 }),
+  })
+  assert.equal(scanned.statusCode, 200)
+  const { scanId, candidates } = scanned.json
+  assert.equal(typeof scanId, 'string')
+  assert.equal(candidates.length, 1)
+
+  const noScan = await add({ revision: 1, items: [{ path: candidates[0].path }] })
+  assert.equal(noScan.statusCode, 400)
+  assert.equal(noScan.json.error, 'unknown_scan')
+
+  const stale = await add({ revision: 1, scanId: 'not-a-scan', items: [{ path: candidates[0].path }] })
+  assert.equal(stale.statusCode, 400)
+  assert.equal(stale.json.error, 'unknown_scan')
+
+  const outside = await add({ revision: 1, scanId, items: [{ path: path.join(dir, 'evil.py') }] })
+  assert.equal(outside.statusCode, 400)
+  assert.equal(outside.json.error, 'path_not_scanned')
+
+  const ok = await add({ revision: 1, scanId, items: [{ path: candidates[0].path, cwd: candidates[0].cwd }] })
+  assert.equal(ok.statusCode, 200)
+  assert.equal(ok.json.added.length, 1)
+
+  await rm(dir, { recursive: true, force: true })
 })

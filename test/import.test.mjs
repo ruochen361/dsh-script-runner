@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import os from 'node:os'
 import path from 'node:path'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { scanWorkspace } from '../lib/import.mjs'
+import { createScanStore, scanWorkspace } from '../lib/import.mjs'
 
 async function tree() {
   const root = await mkdtemp(path.join(os.tmpdir(), 'sr-import-'))
@@ -42,4 +42,23 @@ test('扫描: maxCandidates 截断', async () => {
 test('扫描: 坏目录报 400', async () => {
   await assert.rejects(() => scanWorkspace({ dir: path.join(os.tmpdir(), 'sr-not-exist-xyz') }), (error) => error.status === 400 && error.code === 'bad_cwd')
   await assert.rejects(() => scanWorkspace({}), (error) => error.status === 400)
+})
+
+test('扫描快照: put/get、TTL 过期与容量淘汰', () => {
+  let clock = 0
+  const store = createScanStore({ ttlMs: 100, maxEntries: 2, now: () => clock })
+  const first = store.put(['a.py', 'b.py'])
+  assert.deepEqual([...store.get(first)].sort(), ['a.py', 'b.py'])
+  assert.equal(store.get('nope'), null)
+
+  clock = 101
+  assert.equal(store.get(first), null)
+
+  const second = store.put(['c.py'])
+  const third = store.put(['d.py'])
+  const fourth = store.put(['e.py'])
+  assert.equal(store.size, 2)
+  assert.equal(store.get(second), null)
+  assert.ok(store.get(third).has('d.py'))
+  assert.ok(store.get(fourth).has('e.py'))
 })

@@ -60,7 +60,7 @@
 **库的管理**（左列）
 
 - 顶部两个动作：`+ 导入`（扫工作区里的 `.ps1/.py/.sh/.cmd/.bat`）、`搜索/标签筛选`。
-- 每行悬停出「⋯」：重命名 / 编辑参数 / 禁用 / 归档 / 复制 / 在资源管理器里打开。**编辑只改元数据**（名字、标签、参数标签与默认值、超时），`command`/`cwd`/`env` 只读（见 §7）。
+- 每行悬停出「⋯」：重命名 / 编辑参数 / 禁用 / 归档 / 复制 / 在资源管理器里打开。**编辑只改元数据**（名字、标签、参数标签与默认值、超时、cwd），`command`/`env` 只读（见 §7）。
 - 行尾状态点：正常（灰）/ 脚本文件已变更（黄）/ 路径或 cwd 不存在（红，不可运行）/ 运行中（蓝）。
 - 排序：当前工作区的脚本置顶（`script.cwd` 与工作区 `path` 前缀匹配，最长匹配优先），其余按 `updatedAt` 倒序；拿不到当前工作区就只按 `updatedAt` 倒序（§5 第 14 条）。
 - 删除是归档：从列表消失、历史仍指得着、可从「已归档」恢复。
@@ -246,8 +246,8 @@ argv.push(...positional.sort(by position).map(x => x.value))
 | POST | `/dsh-script-runner/scripts/save` | `{ revision, script }` | `{ revision, script, warnings }` |
 | POST | `/dsh-script-runner/scripts/delete` | `{ revision, id }` | `{ revision, id }`（该条已转 `archived`） |
 | POST | `/dsh-script-runner/scripts/restore` | `{ revision, id }` | `{ revision, id }`（恢复为 `normal`） |
-| POST | `/dsh-script-runner/import/scan` | `{ dir, depth? }` | `{ candidates: Candidate[] }` |
-| POST | `/dsh-script-runner/import/add` | `{ revision, items: [{ path, cwd?, tags? }] }` | `{ revision, added: Script[], skipped: [{ path, reason }] }` |
+| POST | `/dsh-script-runner/import/scan` | `{ dir, depth? }` | `{ candidates: Candidate[], scanId }` |
+| POST | `/dsh-script-runner/import/add` | `{ revision, scanId, items: [{ path, cwd?, tags? }] }` | `{ revision, added: Script[], skipped: [{ path, reason }] }` |
 
 **id 一律走 query 或 body**：`kind: 'exact'` 只比 pathname、而且没有通配符（§5 第 12 条），`/runs/:id` 是一条名叫 `:id` 的字面量路径，注册得上但永远命中不了。
 
@@ -257,8 +257,10 @@ argv.push(...positional.sort(by position).map(x => x.value))
 |---|---|---|
 | 400 | `invalid_params` | 值不合法，附 `fields: [{name, message}]` |
 | 400 | `invalid_script` | 入库/编辑的字段不合法，附 `fields` |
+| 400 | `unknown_scan` | `/import/add` 没带 scanId，或扫描快照已过期（10 分钟） |
+| 400 | `path_not_scanned` | `/import/add` 里有路径不在本次扫描结果内 |
 | 400 | `bad_request` | body 非 JSON / 超 64KB / 未知字段 |
-| 404 | `unknown_script` | scriptId 不在 registry（含已归档） |
+| 404 | `unknown_script` | scriptId 不在 registry（含已归档），或页面保存的 id 不存在 |
 | 404 | `unknown_run` | runId 不存在 |
 | 404 | `unknown_dir` | 导入扫描的目录不存在或不可读 |
 | 405 | `method_not_allowed` | 带 `allow` 头 |
@@ -272,7 +274,9 @@ argv.push(...positional.sort(by position).map(x => x.value))
 
 请求体上限 64KB、读取超时 10s（沿用 work-summary 的 `readJsonBody` 形状，补一条超时）。响应一律 `cache-control: no-store`。
 
-**`/scripts/save` 的合并规则**：请求里的 `script.command` / `cwd` / `env` / `file` / `source` / `createdAt` 一律忽略、取服务端现值；`params` 整体替换；`updatedAt` 由服务端写。这样页面把旧对象整体回传也改不坏 `command`（D10 的落地方式）。
+**`/scripts/save` 的合并规则**：保存必须带已存在的 `id`（否则 `404 unknown_script`）；请求里的 `script.command` / `env` / `argv` / `path` / `file` / `visibility` / `source` / `createdAt` / `timeoutMs` 一律忽略、取服务端现值；`name` / `description` / `tags` / `params` / `encoding` / `cwd` 才会合并，`params` 整体替换；`updatedAt` 由服务端写。这样页面把旧对象整体回传也改不坏 `command`，也造不出新脚本来跑（D10 的落地方式）。
+
+**`/import/add` 的路径校验**：`/import/scan` 返回一次性的 `scanId`（内存快照，TTL 10 分钟、最多保留 5 份）；`/import/add` 必须带 `scanId`，且每个 `item.path` 都在该快照里，否则 `400 unknown_scan` / `400 path_not_scanned`。这是「新增脚本只有 script_add 或已扫描路径」的硬约束。
 
 **`visibility` 过滤**：`/scripts` 默认 `audience=page`，只给 `normal`；`audience=page&archived=1` 给 `archived`（库管理的「已归档」视图靠它，否则归档了就再也恢复不了）；`audience=agent` 给 `normal + agent-only`。`agent-only` 永远不出现在页面，`archived` 永远不出现在 agent 结果。
 

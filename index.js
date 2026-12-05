@@ -26,7 +26,7 @@ import {
 } from './lib/http.mjs'
 import { RegistryStore } from './lib/registry.mjs'
 import { Catalog } from './lib/catalog.mjs'
-import { scanWorkspace } from './lib/import.mjs'
+import { createScanStore, scanWorkspace } from './lib/import.mjs'
 import { loadSettings } from './lib/settings.mjs'
 import { buildArgv, resolveValues } from './lib/argv.mjs'
 import { RunManager, isTerminal } from './lib/runs.mjs'
@@ -257,6 +257,8 @@ export function apply(ctx) {
   let settings = null
   let manager = null
   let readyPromise = null
+  // 扫描结果快照随插件实例存活；重载后旧 scanId 自然失效，页面重扫即可。
+  const scanStore = createScanStore()
 
   const readLastValues = async () => {
     try {
@@ -499,7 +501,8 @@ export function apply(ctx) {
       await requireReady()
       const body = await readJson(req)
       const result = await scanWorkspace({ dir: body.dir, depth: body.depth })
-      sendJson(res, 200, result)
+      const scanId = scanStore.put(result.candidates.map((candidate) => candidate.path))
+      sendJson(res, 200, { ...result, scanId })
     } catch (error) {
       sendError(res, error)
     }
@@ -514,7 +517,15 @@ export function apply(ctx) {
       if (!Number.isInteger(body.revision) || body.revision < 0) {
         throw new HttpError(400, 'invalid_params', 'revision 必须是非负整数')
       }
-      const result = await catalog.addMany({ revision: body.revision, items: body.items })
+      const items = Array.isArray(body.items) ? body.items : []
+      const scanned = scanStore.get(body.scanId)
+      if (!scanned) {
+        throw new HttpError(400, 'unknown_scan', '扫描结果已失效，请重新扫描目录后再入库')
+      }
+      if (items.some((item) => !item || typeof item.path !== 'string' || !scanned.has(item.path))) {
+        throw new HttpError(400, 'path_not_scanned', '有脚本不在本次扫描结果里，请重新扫描')
+      }
+      const result = await catalog.addMany({ revision: body.revision, items })
       sendJson(res, 200, {
         revision: result.revision,
         added: result.added.map((entry) => ({ script: publicScript(entry.script), warnings: entry.warnings })),

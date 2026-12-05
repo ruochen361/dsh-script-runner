@@ -657,6 +657,7 @@ window.__ModuleLoader__.load({
       const [depth, setDepth] = useState(3)
       const [scanning, setScanning] = useState(false)
       const [adding, setAdding] = useState(false)
+      const [scanId, setScanId] = useState('')
       const [candidates, setCandidates] = useState([])
       const [picked, setPicked] = useState(() => new Set())
       const [error, setError] = useState('')
@@ -671,6 +672,7 @@ window.__ModuleLoader__.load({
       }, [onClose])
 
       const scan = async () => {
+        if (scanning) return
         if (!dir.trim()) {
           setError('先填要扫描的目录')
           return
@@ -682,10 +684,12 @@ window.__ModuleLoader__.load({
           const data = await postJson('/import/scan', { dir: dir.trim(), depth })
           setCandidates(data.candidates ?? [])
           setPicked(new Set())
+          setScanId(data.scanId ?? '')
           rememberImportDir(dir.trim())
         } catch (failure) {
           setError(errorText(failure))
           setCandidates([])
+          setScanId('')
         } finally {
           setScanning(false)
         }
@@ -707,7 +711,7 @@ window.__ModuleLoader__.load({
         setError('')
         try {
           const items = candidates.filter((candidate) => picked.has(candidate.path)).map((candidate) => ({ path: candidate.path, cwd: candidate.cwd }))
-          const data = await postJson('/import/add', { revision, items })
+          const data = await postJson('/import/add', { revision, scanId, items })
           setResult(data)
           await onImported(data)
           setCandidates((current) => current.filter((candidate) => !picked.has(candidate.path)))
@@ -717,6 +721,10 @@ window.__ModuleLoader__.load({
           if (failure.code === 'stale_registry') {
             await onImported(null)
             onClose()
+          } else if (failure.code === 'unknown_scan' || failure.code === 'path_not_scanned') {
+            setCandidates([])
+            setPicked(new Set())
+            setScanId('')
           }
         } finally {
           setAdding(false)
