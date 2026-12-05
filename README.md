@@ -3,7 +3,7 @@
 把本机脚本变成带参数表单的按钮：填参数 → 运行 → 实时看输出 → 留下可回放的运行记录。人和 agent 共用同一个 runner。
 
 - 参数在宿主侧校验，只进 `argv`，永远不过 shell
-- 输出按编码判定后逐段流式返回，支持断线重连与历史重放
+- 输出按编码判定后逐段流式返回，支持断线重连（按流 offset 续传，最多 4 次退避）与历史重放（从每流末尾 512KB 起播）
 - 登记、改参数、归档、工作区导入都能在页面完成，也能用 `script_add` / `script_update` 工具
 
 设计文档见 [`docs/DESIGN.md`](docs/DESIGN.md)，安装位置与数据目录见 [`docs/DETAIL.md`](docs/DETAIL.md)。
@@ -91,4 +91,6 @@ npm run check   # node --check index.js / client.js
 
 - Windows Store 版 `pwsh` 是 `WindowsApps` 别名，DSH 子进程环境可能解析不到；入库时会提示，可改用 `powershell.exe` 或 MSI 版 PowerShell 7
 - 浏览器拿不到本机真实路径，`path` 类型只能手填
+- 页面输出只保留最近 40 万字符，更早的部分会丢弃并在顶部提示；完整日志在 `runs/<id>/stdout.log` / `stderr.log`
+- 断线后最多自动重连 4 次（0.5/1/2/4s）；宿主长时间停机后需要手动点历史重放
 - 同时最多跑 2 个，队列 8 个

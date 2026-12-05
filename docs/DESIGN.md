@@ -293,12 +293,12 @@ event: end
 data: {}
 ```
 
-- `offset` 是该段文本在对应 `.log` 文件里的**结束字节偏移**；客户端重连时用 `?from=<已收到的 offset>` 续传，服务端 `fs.createReadStream({ start: from })`，天然不丢不重。
+- `offset` 是该段文本在对应 `.log` 文件里的**结束字节偏移**；客户端重连时用 `?fromStdout=<offset>&fromStderr=<offset>` 按流续传，服务端 `fs.createReadStream({ start: from })`，起始位置不在行首时向后对齐到下一个 `\n`（最多 4KB），天然不丢不重。
 - `text` 帧单条 ≤ 64KB，超出切多条；每 15s 发 `: ping` 注释帧；25s 内无数据视为慢客户端。
-- 连接上限 32，单连接写缓冲 > 1MB 直接断开（`stream:drop`），客户端指数退避 3s→30s 重建。
-- **重连不用浏览器自带的 `Last-Event-ID`**：客户端自己 `close()` 后带最新 `?from=` 重开，否则 offset 会丢（`dsh-attention-hub` 的同一教训）。
+- 连接上限 32；v0.1 不检测慢客户端写缓冲，断线由客户端兜底：网络错误/5xx 按 0.5/1/2/4s 退避重连，最多 4 次；`400/404/415/429` 不重试，直接提示。
+- **重连不用浏览器自带的 `Last-Event-ID`**：客户端自己 `abort()` 后带最新 `fromStdout`/`fromStderr` 重开，否则 offset 会丢（`dsh-attention-hub` 的同一教训）。
 - **什么时候才 `end`**：每轮读到文件末尾后看 run 状态——`queued/running` 就停在这一轮等新字节（100ms 后再看），只有 `exited/killed/failed` **且** `offset >= size` 才发 `end` 并关闭，客户端随后不再重连。不能凭「读到 EOF」就 end，运行中的脚本随时会再写。
-- `?from=` 大于当前文件 size（日志被淘汰或截断）：从当前 size 起继续，先补一帧 `status` 说明 `truncated`，不报错、不回退到 0。
+- `fromStdout`/`fromStderr` 大于当前文件 size（日志被淘汰或截断）：从当前 size 起继续，先补一帧 `status` 说明 `truncated`，不报错、不回退到 0。
 - 历史重放走同一条路：已结束的 run 用 `from=0`，读到末尾自然 `end`。
 - **`Content-Type: text/event-stream` 必须在第一次 `write()` 之前设好**：DSH 的 webServer 内置 gzip 中间件（`compression: 'gzip'` 时生效），它的 filter 对 `text/event-stream` 返回 false、本意是不压 SSE，但判断发生在首次写/flush 那一刻——先 write 再 setHeader 就会被压，`res.flush()` 也救不回来，页面表现是「一直转圈没有字」。
 
@@ -469,7 +469,7 @@ handle.done.then(outcome => ...)
 
 不设内存环形缓冲：**文件即流**。写 stream 落盘后 `stat().size` 就是最新 offset；SSE 尾巴每 100ms 从 `lastOffset` 读到当前 size，发 `text` 帧。这样断线重连、多客户端、历史重放、agent 读取走同一条路径（都是「从某个 offset 读文件」）。
 
-前端**只保留最近 2000 行 DOM**（更早的折叠成「加载更早」，按 offset 回读），否则一次 16MB 的测试输出足以把页面拖死。`stderr` 与 `stdout` 共用一条时间线，靠颜色区分。
+前端**只保留最近 40 万字符**（超出从头部丢弃，并在输出头提示「已省略前 N 字」），不做「加载更早」的回读；同流 chunk 合并、rAF/100ms 批渲染，否则一次 16MB 的测试输出足以把页面拖死。`stderr` 与 `stdout` 共用一条时间线，靠颜色区分。
 
 列表的「可运行」健康检查（`cwd` 在不在、`file.mtimeMs` 变没变）惰性做：只 stat 当前可见的 20 条，其余显示「未检查」，选中时再查。网络盘上 200 次 stat 会让首屏卡两秒，而绝大多数条目根本不会被点开。
 
@@ -532,7 +532,7 @@ handle.done.then(outcome => ...)
 | P3 ✅ | **已解决：`env` 叠加在「清洗过的宿主环境」上**——基线 = 宿主环境 − `*KEY*`/`*PASSWORD*`/`*SECRET*`/`*TOKEN*` − `DSH_*` + 代理变量，再按平台合并 `env`（Windows 大小写不敏感） | 源码实证（`childEnv` / `scrubbedParentEnv` / `SENSITIVE_ENV_PATTERN`），结论见 §5 第 13 条 |
 | P4 ✅ | **能拿，但只算增强**：`uiWorkspace.selection`（persist `dsh.sessions.current`）→ `workspaces.list` 的 `items[].path`；两个来源都是 TS `private` 字段，页面必须可降级 | 源码实证（`UiWorkspaceService` 字段声明与 `startSession` 里同一段推导），结论见 §5 第 14 条 |
 | P5 ✅（先例） | **不需要单独验**：同一个界面里 `dsh-attention-hub` 已经在用 `new EventSource(...)` + 手动重连（`onerror` 里先 `close()` 再 3s→30s 退避重建），真机跑通；本插件同样不依赖浏览器自动重连（客户端永远自己带 `?from=` 重开） | 先例见 `dsh-attention-hub/client.js:520`、`:547-568`；设计上已绕开自动重连 |
-| P6 → 验收项（M3） | **改成验收，不做探针**：10MB 输出的 CPU 由「服务端 64KB 切帧 + 客户端 100ms 批渲染 + 正文超 200KB 折叠」三点构造性消解，只能等页面写出来再量 | §11：跑 `yes` 类脚本 30s，看掉帧与内存曲线 |
+| P6 → 验收项（M3） | **改成验收，不做探针**：10MB 输出的 CPU 由「服务端 64KB 切帧 + 客户端同流合并 + rAF/100ms 批渲染 + 40 万字符上限」四点构造性消解，只能等页面写出来再量 | §11：跑 `yes` 类脚本 30s，看掉帧与内存曲线 |
 | P7 ✅ | **已解决：只按 pathname 匹配，query 不参与**——`new URL(req.url,'http://x')` 取 `pathname`，先查 exact 全等表，未命中再取最长前缀；exact 没有通配符 | 源码实证（`webServer` 的 `[Service.init]`、`match()`、`register()`），结论见 §5 第 12 条 |
 
 P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 转 M3 验收。§9 不再有任何阻塞 M1 的未决项。
@@ -560,10 +560,10 @@ P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 
 - [ ] 带 query 的路由全部命中（`/stream?runId=&from=`、`/runs?before=`、`/scripts?audience=`），且 `/stream` 的响应头是 `text/event-stream`、**没有** `content-encoding`（gzip 没插进来）。
 - [ ] 同一 `(kind, path)` 重复注册抛出的错误被接住并记日志，插件不会因此起不来。
 - [ ] `yes` 类脚本跑到 256MB 被打断，历史记 `killed/output-limit`，磁盘不爆。
-- [ ] 10MB 输出跑满 30s：页面不白屏、滚动不卡死，正文超 200KB 后折叠成「展开全部」，内存不随输出线性增长（P6）。
+- [ ] 10MB 输出跑满 30s：页面不白屏、滚动不卡死，超过 40 万字符后有「已省略前 N 字」提示、内存不随输出线性增长（P6）。
 - [ ] 同一个打印中文的 `.ps1`，在「终端启动的 DSH」（子进程有控制台 → GBK）与「GUI 启动的 DSH」（无控制台 → UTF-8）两种宿主下，页面都显示「中文」，不是方块或替换符。
 - [ ] 一个先输出 50KB ASCII、再输出中文的脚本，`auto` 在中文出现时判对编码，且前半段不重复、不丢字节。
-- [ ] 断线重连：`?from=` 续传后拼起来的文本与 `.log` 逐字节相等。
+- [ ] 断线重连：网络中断/宿主重启后客户端按 `fromStdout`/`fromStderr` 自动续传（最多 4 次，0.5/1/2/4s 退避），拼起来的文本与 `.log` 逐字节相等；`404/429` 不重试。
 - [ ] 重载插件：在跑的 run 变 `killed/reload`；重启宿主：残留 `running` 变 `failed/orphaned`。
 - [ ] 历史超过 200 条 / 总量超 1GB 时按最旧淘汰，不误删在用 run。
 - [ ] 页面无 registry、脚本 cwd 失效、脚本超时、脚本退出 1，四种状态下都有可读文案且页面不白屏。

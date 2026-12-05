@@ -138,3 +138,75 @@ test('表单: 模块暴露 slot 注册与测试钩子', () => {
   assert.equal(typeof mod.apply, 'function')
   assert.equal(typeof mod.__test.appendOutput, 'function')
 })
+
+test('输出: 同流合并、异流分段、超预算截断并累计 dropped', () => {
+  const { appendOutput, byteLength } = mod.__test
+  const empty = { entries: [], dropped: 0 }
+  let state = appendOutput(empty, 'stdout', 'a')
+  assert.equal(state.entries.length, 1)
+  state = appendOutput(state, 'stdout', 'b')
+  assert.equal(state.entries.length, 1)
+  assert.equal(state.entries[0].text, 'ab')
+  state = appendOutput(state, 'stderr', 'c')
+  assert.equal(state.entries.length, 2)
+  assert.equal(byteLength('中文'), 6)
+
+  const long = appendOutput(empty, 'stdout', 'a'.repeat(300000))
+  const cut = appendOutput(long, 'stdout', 'b'.repeat(200000))
+  assert.ok(cut.dropped > 0)
+  const total = cut.entries.reduce((sum, entry) => sum + entry.text.length, 0)
+  assert.ok(total <= 400000)
+})
+
+test('输出: 耗时格式在分钟边界不出现 1m60s', () => {
+  const { formatDuration } = mod.__test
+  assert.equal(formatDuration(999), '999ms')
+  assert.equal(formatDuration(1000), '1s')
+  assert.equal(formatDuration(59999), '60s')
+  assert.equal(formatDuration(60000), '1m0s')
+  assert.equal(formatDuration(119999), '2m0s')
+})
+
+test('运行页: 选活动 run 与重挂最新 running', () => {
+  const { pickActiveRun, pickLatestRunning, shouldAcceptEvent } = mod.__test
+  const running = { runId: 'r2', status: 'running' }
+  const history = [{ runId: 'r1', status: 'exited' }, running]
+  assert.equal(pickLatestRunning(history), running)
+  assert.equal(pickLatestRunning([{ runId: 'r1', status: 'exited' }]), null)
+  assert.equal(pickActiveRun(running, history, 'r2'), running)
+  assert.equal(pickActiveRun({ runId: 'r9' }, history, 'r2').runId, 'r2')
+  assert.equal(shouldAcceptEvent('r2', 'r2'), true)
+  assert.equal(shouldAcceptEvent('r1', 'r2'), false)
+  assert.equal(shouldAcceptEvent(null, 'r2'), false)
+})
+
+test('运行页: 重连续传地址与退避、可重试判定', () => {
+  const { streamUrl, nextReconnectDelay, isRetryableError } = mod.__test
+  const url = streamUrl('r1', { stdout: 10, stderr: 20 })
+  assert.ok(url.includes('/stream?runId=r1'))
+  assert.ok(url.includes('fromStdout=10'))
+  assert.ok(url.includes('fromStderr=20'))
+  assert.equal(nextReconnectDelay(0), 500)
+  assert.equal(nextReconnectDelay(3), 4000)
+  assert.equal(nextReconnectDelay(99), 4000)
+  assert.equal(isRetryableError({ status: 404 }), false)
+  assert.equal(isRetryableError({ status: 429 }), false)
+  assert.equal(isRetryableError({ status: 503 }), true)
+  assert.equal(isRetryableError(new Error('network')), true)
+})
+
+test('表单: 记住上次值只合并非空值，保存后参数增删对齐', () => {
+  const { mergeLastValues, reconcileValues } = mod.__test
+  const script = { id: 'demo', lastValues: { a: 1, b: 2 } }
+  assert.deepEqual(mergeLastValues(script, { a: '', b: 3, flag: false }), { a: 1, b: 3, flag: false })
+  assert.deepEqual(mergeLastValues(script, { a: null, b: undefined }), { a: 1, b: 2 })
+
+  const paramScript = {
+    params: [
+      { name: 'a', type: 'string' },
+      { name: 'b', type: 'number', default: 2 },
+      { name: 'c', type: 'switch' },
+    ],
+  }
+  assert.deepEqual(reconcileValues(paramScript, { a: 'x', gone: 9 }), { a: 'x', b: 2 })
+})

@@ -15,6 +15,10 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'dsh-script-runner'
     const API = '/dsh-script-runner'
     const MAX_OUTPUT_CHARS = 400000
+    const OUTPUT_MERGE_LIMIT = 64 * 1024
+    const REPLAY_TAIL_BYTES = 512 * 1024
+    const MAX_RECONNECTS = 4
+    const EMPTY_OUTPUT = { entries: [], dropped: 0 }
     const IMPORT_DIR_KEY = 'dsh-script-runner.import-dir'
     const NARROW_WIDTH = 760
 
@@ -325,8 +329,93 @@ window.__ModuleLoader__.load({
     function formatDuration(ms) {
       if (typeof ms !== 'number' || !Number.isFinite(ms)) return ''
       if (ms < 1000) return `${ms}ms`
-      if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`
-      return `${Math.floor(ms / 60000)}m${Math.round((ms % 60000) / 1000)}s`
+      const seconds = Math.max(0, Math.round(ms / 1000))
+      if (ms < 60000) return `${seconds}s`
+      return `${Math.floor(seconds / 60)}m${seconds % 60}s`
+    }
+
+    function byteLength(text) {
+      if (!text) return 0
+      try {
+        return new TextEncoder().encode(text).length
+      } catch {
+        return text.length
+      }
+    }
+
+    function delay(ms, signal) {
+      return new Promise((resolve) => {
+        const timer = setTimeout(resolve, ms)
+        const stop = () => {
+          clearTimeout(timer)
+          resolve()
+        }
+        if (!signal) return
+        if (signal.aborted) stop()
+        else signal.addEventListener('abort', stop, { once: true })
+      })
+    }
+
+    function pickLatestRunning(history) {
+      return (history ?? []).find((item) => item?.status === 'running' || item?.status === 'queued') ?? null
+    }
+
+    function pickActiveRun(run, history, activeRunId) {
+      if (!activeRunId) return run ?? null
+      if (run && run.runId === activeRunId) return run
+      return (history ?? []).find((item) => item.runId === activeRunId) ?? run ?? null
+    }
+
+    function shouldAcceptEvent(activeRunId, runId) {
+      return Boolean(activeRunId) && activeRunId === runId
+    }
+
+    function streamUrl(runId, offsets = {}) {
+      const fromStdout = Math.max(0, Number(offsets.stdout) || 0)
+      const fromStderr = Math.max(0, Number(offsets.stderr) || 0)
+      return `${API}/stream?runId=${encodeURIComponent(runId)}&fromStdout=${fromStdout}&fromStderr=${fromStderr}`
+    }
+
+    function nextReconnectDelay(attempt) {
+      const delays = [500, 1000, 2000, 4000]
+      return delays[Math.min(Math.max(attempt, 0), delays.length - 1)]
+    }
+
+    function isRetryableError(error) {
+      const status = error?.status
+      if (typeof status !== 'number') return true
+      return status >= 500
+    }
+
+    function streamErrorText(error) {
+      if (error?.status === 404) return '运行记录已被清理，可点历史重放。'
+      if (error?.status === 429) return '输出连接过多，稍后重试。'
+      return errorText(error)
+    }
+
+    function mergeLastValues(script, values) {
+      const next = { ...(script?.lastValues ?? {}) }
+      for (const [key, value] of Object.entries(values ?? {})) {
+        if (isBlankValue(value)) continue
+        next[key] = value
+      }
+      return next
+    }
+
+    function reconcileValues(script, values) {
+      const next = {}
+      const source = values && typeof values === 'object' ? values : {}
+      for (const param of script?.params ?? []) {
+        const value = source[param.name]
+        if (value !== undefined && value !== null) {
+          next[param.name] = value
+          continue
+        }
+        if (param.default === undefined || param.default === null) continue
+        if (param.default === 'today' || param.default === 'now' || param.default === 'last') continue
+        next[param.name] = param.default
+      }
+      return next
     }
 
     function statusLabel(run) {
@@ -472,15 +561,30 @@ window.__ModuleLoader__.load({
       return JSON.stringify(script?.params ?? [], null, 2)
     }
 
-    function appendOutput(list, stream, text) {
-      if (!text) return list
-      const next = list.concat([{ stream, text }])
-      let total = 0
-      for (let index = next.length - 1; index >= 0; index -= 1) {
-        total += next[index].text.length
-        if (total > MAX_OUTPUT_CHARS) return next.slice(index + 1)
+    /** 追加一段输出；同流且末条未超过合并上限时拼进去，超预算从头部丢弃并累计 dropped。 */
+    function appendOutput(state, stream, text) {
+      if (!text) return state
+      const current = state && Array.isArray(state.entries) ? state : EMPTY_OUTPUT
+      const entries = current.entries.slice()
+      const last = entries[entries.length - 1]
+      if (last && last.stream === stream && last.text.length < OUTPUT_MERGE_LIMIT) {
+        entries[entries.length - 1] = { stream, text: last.text + text }
+      } else {
+        entries.push({ stream, text })
       }
-      return next
+      let total = 0
+      let cut = 0
+      for (let index = entries.length - 1; index >= 0; index -= 1) {
+        total += entries[index].text.length
+        if (total > MAX_OUTPUT_CHARS) {
+          cut = index + 1
+          break
+        }
+      }
+      if (cut === 0) return { entries, dropped: current.dropped }
+      let dropped = current.dropped
+      for (let index = 0; index < cut; index += 1) dropped += entries[index].text.length
+      return { entries: entries.slice(cut), dropped }
     }
 
     async function consumeSSE(url, signal, onEvent) {
@@ -493,7 +597,9 @@ window.__ModuleLoader__.load({
         } catch {
           // 非 JSON 响应就用默认文案。
         }
-        throw new Error(message)
+        const error = new Error(message)
+        error.status = res.status
+        throw error
       }
       if (!res.body) throw new Error('当前环境不支持流式响应')
       const reader = res.body.getReader()
@@ -890,6 +996,23 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** 输出正文只依赖 entries；配合 memo 避免每个 chunk 重渲染整棵历史树。 */
+    function OutputBody(props) {
+      const { state, style, innerRef, onScroll, isActive } = props
+      const entries = state?.entries ?? []
+      if (entries.length === 0) {
+        return h('pre', { ref: innerRef, style, onScroll }, h('span', { style: { opacity: 0.45 } }, isActive ? '等待输出…' : '尚未运行。'))
+      }
+      return h(
+        'pre',
+        { ref: innerRef, style, onScroll },
+        entries.map((entry, index) =>
+          h('span', { key: index, style: entry.stream === 'stderr' ? { color: 'var(--dsw-alias-danger, #c62828)' } : null }, entry.text),
+        ),
+      )
+    }
+    const OutputView = typeof React.memo === 'function' ? React.memo(OutputBody) : OutputBody
+
     function App() {
       const [scripts, setScripts] = useState([])
       const [revision, setRevision] = useState(0)
@@ -900,7 +1023,7 @@ window.__ModuleLoader__.load({
       const [values, setValues] = useState({})
       const [rememberLast, setRememberLast] = useState(true)
       const [run, setRun] = useState(null)
-      const [output, setOutput] = useState([])
+      const [output, setOutput] = useState(EMPTY_OUTPUT)
       const [history, setHistory] = useState([])
       const [error, setError] = useState('')
       const [notices, setNotices] = useState([])
@@ -921,8 +1044,18 @@ window.__ModuleLoader__.load({
       const triggerRef = useRef(null)
       const drawerWasOpenRef = useRef(false)
       const startingRef = useRef(false)
+      const selectedRef = useRef(null)
+      const rememberLastRef = useRef(true)
+      const activeRef = useRef(null)
+      const submittedRef = useRef(null)
+      const pendingRef = useRef([])
+      const flushTimerRef = useRef(0)
+      const historySeqRef = useRef(0)
+      const lineRefs = useRef(new Map())
 
       const selected = useMemo(() => scripts.find((script) => script.id === selectedId) ?? null, [scripts, selectedId])
+      selectedRef.current = selected
+      rememberLastRef.current = rememberLast
 
       const loadScripts = useCallback(async (archived = showArchived) => {
         setLoading(true)
@@ -994,66 +1127,206 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         setEditing(false)
-        if (!selected) {
+        const script = selectedRef.current
+        if (!script) {
           setValues({})
           return
         }
-        setValues(initialValues(selected, rememberLast))
-      }, [selected?.id, selected?.lastValues, rememberLast])
+        setValues(initialValues(script, rememberLast))
+      }, [selected?.id, rememberLast])
 
       const loadHistory = useCallback(async (scriptId) => {
+        const seq = ++historySeqRef.current
         if (!scriptId) {
-          setHistory([])
-          return
+          if (seq === historySeqRef.current) setHistory([])
+          return []
         }
         try {
           const data = await api(`/runs?limit=20&scriptId=${encodeURIComponent(scriptId)}`)
-          setHistory(data.runs ?? [])
+          if (seq !== historySeqRef.current) return data.runs ?? []
+          const rows = data.runs ?? []
+          setHistory(rows)
+          return rows
         } catch {
-          setHistory([])
+          if (seq === historySeqRef.current) setHistory([])
+          return []
         }
       }, [])
 
-      useEffect(() => {
-        loadHistory(selected?.id)
-        setRun(null)
-        setOutput([])
-      }, [selected?.id, loadHistory])
+      const flushPending = useCallback(() => {
+        if (flushTimerRef.current) {
+          if (typeof window !== 'undefined' && window.cancelAnimationFrame) window.cancelAnimationFrame(flushTimerRef.current)
+          else clearTimeout(flushTimerRef.current)
+          flushTimerRef.current = 0
+        }
+        const chunks = pendingRef.current
+        if (chunks.length === 0) return
+        pendingRef.current = []
+        const activeId = activeRef.current?.runId
+        let stdout = 0
+        let stderr = 0
+        for (const chunk of chunks) {
+          if (chunk.stream === 'stderr') stderr += byteLength(chunk.text)
+          else stdout += byteLength(chunk.text)
+        }
+        setOutput((current) => {
+          let next = current
+          for (const chunk of chunks) next = appendOutput(next, chunk.stream, chunk.text)
+          return next
+        })
+        if (activeId) {
+          setRun((current) => {
+            if (!current || current.runId !== activeId) return current
+            const bytes = current.bytes ?? { stdout: 0, stderr: 0 }
+            return {
+              ...current,
+              bytes: { stdout: (bytes.stdout ?? 0) + stdout, stderr: (bytes.stderr ?? 0) + stderr },
+            }
+          })
+        }
+      }, [])
+
+      const queueText = useCallback(
+        (stream, text) => {
+          if (!text) return
+          pendingRef.current.push({ stream, text })
+          if (flushTimerRef.current) return
+          if (typeof window !== 'undefined' && window.requestAnimationFrame) {
+            flushTimerRef.current = window.requestAnimationFrame(() => {
+              flushTimerRef.current = 0
+              flushPending()
+            })
+          } else {
+            flushTimerRef.current = setTimeout(() => {
+              flushTimerRef.current = 0
+              flushPending()
+            }, 100)
+          }
+        },
+        [flushPending],
+      )
 
       const stopStream = useCallback(() => {
+        if (flushTimerRef.current) {
+          if (typeof window !== 'undefined' && window.cancelAnimationFrame) window.cancelAnimationFrame(flushTimerRef.current)
+          else clearTimeout(flushTimerRef.current)
+          flushTimerRef.current = 0
+        }
+        pendingRef.current = []
         if (abortRef.current) {
           abortRef.current.abort()
           abortRef.current = null
         }
       }, [])
 
-      useEffect(() => () => stopStream(), [stopStream])
-
       const watch = useCallback(
-        async (runId, from = 0) => {
+        async (runId, options = {}) => {
           stopStream()
           const controller = new AbortController()
           abortRef.current = controller
+          const scriptId = options.scriptId ?? selectedRef.current?.id ?? ''
+          activeRef.current = { runId, scriptId }
+          const offsets = {
+            stdout: Math.max(0, Number(options.fromStdout) || 0),
+            stderr: Math.max(0, Number(options.fromStderr) || 0),
+          }
+          let attempt = 0
           try {
-            await consumeSSE(`${API}/stream?runId=${encodeURIComponent(runId)}&from=${from}`, controller.signal, (event, payload) => {
-              if (event === 'text') {
-                setOutput((current) => appendOutput(current, payload.stream, payload.text))
-              } else if (event === 'status') {
-                setRun((current) => ({ ...(current ?? {}), ...payload }))
-              } else if (event === 'end') {
-                setRun((current) => ({ ...(current ?? {}), ...payload }))
-                setBusy(false)
-                loadHistory(selected?.id)
+            for (;;) {
+              if (controller.signal.aborted) return
+              let ended = false
+              let sawEvent = false
+              try {
+                await consumeSSE(streamUrl(runId, offsets), controller.signal, (event, payload) => {
+                  if (controller.signal.aborted) return
+                  if (!shouldAcceptEvent(activeRef.current?.runId, runId)) return
+                  sawEvent = true
+                  if (event === 'text') {
+                    if (payload.stream === 'stdout' || payload.stream === 'stderr') {
+                      offsets[payload.stream] = Number(payload.offset) || offsets[payload.stream]
+                    }
+                    queueText(payload.stream, payload.text)
+                  } else if (event === 'status') {
+                    setRun((current) => ({ ...(current ?? {}), ...payload }))
+                  } else if (event === 'end') {
+                    ended = true
+                    setRun((current) => ({ ...(current ?? {}), ...payload }))
+                    flushPending()
+                    setBusy(false)
+                    if (activeRef.current?.runId === runId) activeRef.current = null
+                    loadHistory(scriptId)
+                    if (
+                      rememberLastRef.current &&
+                      payload.status === 'exited' &&
+                      payload.exitCode === 0 &&
+                      submittedRef.current?.scriptId === scriptId
+                    ) {
+                      const submitted = submittedRef.current.values
+                      setScripts((current) =>
+                        current.map((script) =>
+                          script.id === scriptId ? { ...script, lastValues: mergeLastValues(script, submitted) } : script,
+                        ),
+                      )
+                    }
+                  }
+                })
+              } catch (failure) {
+                if (controller.signal.aborted) return
+                if (!isRetryableError(failure) || attempt >= MAX_RECONNECTS) {
+                  flushPending()
+                  setBusy(false)
+                  setError(isRetryableError(failure) ? '输出连接已断开，可点历史重新观看。' : streamErrorText(failure))
+                  activeRef.current = null
+                  return
+                }
+                await delay(nextReconnectDelay(attempt), controller.signal)
+                attempt += 1
+                continue
               }
-            })
-          } catch (failure) {
-            if (!controller.signal.aborted) setError(errorText(failure))
+              if (ended) return
+              if (controller.signal.aborted) return
+              if (sawEvent) attempt = 0
+              if (attempt >= MAX_RECONNECTS) {
+                flushPending()
+                setBusy(false)
+                setError('输出连接已断开，可点历史重新观看。')
+                activeRef.current = null
+                return
+              }
+              await delay(nextReconnectDelay(attempt), controller.signal)
+              attempt += 1
+            }
           } finally {
             if (abortRef.current === controller) abortRef.current = null
           }
         },
-        [loadHistory, selected?.id, stopStream],
+        [flushPending, loadHistory, queueText, stopStream],
       )
+
+      useEffect(() => {
+        const scriptId = selected?.id
+        stopStream()
+        activeRef.current = null
+        submittedRef.current = null
+        setBusy(false)
+        setRun(null)
+        setOutput(EMPTY_OUTPUT)
+        let cancelled = false
+        loadHistory(scriptId).then((rows) => {
+          if (cancelled || !scriptId) return
+          if (selectedRef.current?.id !== scriptId) return
+          const target = pickLatestRunning(rows)
+          if (!target) return
+          setRun(target)
+          setBusy(true)
+          watch(target.runId, { scriptId }).catch(() => {})
+        })
+        return () => {
+          cancelled = true
+        }
+      }, [loadHistory, selected?.id, stopStream, watch])
+
+      useEffect(() => () => stopStream(), [stopStream])
 
       const applySaved = useCallback((data) => {
         if (!data) return
@@ -1062,6 +1335,7 @@ window.__ModuleLoader__.load({
         if (saved?.id) {
           setScripts((current) => current.map((script) => (script.id === saved.id ? saved : script)))
           setSelectedId(saved.id)
+          setValues((current) => reconcileValues(saved, current))
         }
         if (data.warnings?.length) setNotices(data.warnings)
         else setNotices([])
@@ -1154,16 +1428,19 @@ window.__ModuleLoader__.load({
         startingRef.current = true
         setBusy(true)
         setError('')
-        setOutput([])
+        setOutput(EMPTY_OUTPUT)
         try {
-          const data = await postJson('/run', { scriptId: selected.id, values: collectValues(selected, values) })
+          const payload = collectValues(selected, values)
+          submittedRef.current = { scriptId: selected.id, values: payload }
+          const data = await postJson('/run', { scriptId: selected.id, values: payload })
           setRun({ runId: data.runId, scriptId: selected.id, scriptName: selected.name, status: data.status })
           setHistory((current) => [
             { runId: data.runId, scriptId: selected.id, scriptName: selected.name, status: data.status, queuedAt: new Date().toISOString(), argv: [], bytes: { stdout: 0, stderr: 0 } },
             ...current,
           ])
-          watch(data.runId, 0)
+          watch(data.runId, { scriptId: selected.id })
         } catch (failure) {
+          submittedRef.current = null
           setBusy(false)
           setError(errorText(failure))
         } finally {
@@ -1189,21 +1466,28 @@ window.__ModuleLoader__.load({
         async (historyRun) => {
           setError('')
           setBusy(historyRun.status === 'running' || historyRun.status === 'queued')
-          setOutput([])
+          submittedRef.current = null
+          stopStream()
+          setOutput(EMPTY_OUTPUT)
           try {
             const data = await api(`/run?id=${encodeURIComponent(historyRun.runId)}`)
             setRun(data.run)
-            watch(historyRun.runId, 0)
+            const bytes = data.run?.bytes ?? {}
+            watch(historyRun.runId, {
+              scriptId: historyRun.scriptId ?? selectedRef.current?.id ?? '',
+              fromStdout: Math.max(0, (bytes.stdout ?? 0) - REPLAY_TAIL_BYTES),
+              fromStderr: Math.max(0, (bytes.stderr ?? 0) - REPLAY_TAIL_BYTES),
+            })
           } catch (failure) {
             setBusy(false)
             setError(errorText(failure))
           }
         },
-        [watch],
+        [stopStream, watch],
       )
 
       const activeRunId = run?.runId ?? ''
-      const active = activeRunId ? history.find((item) => item.runId === activeRunId) ?? run : run
+      const active = pickActiveRun(run, history, activeRunId)
       const isActive = busy || active?.status === 'running' || active?.status === 'queued'
       const issues = useMemo(() => validateValues(selected, values), [selected, values])
       const issueCount = Object.keys(issues).length
@@ -1290,7 +1574,7 @@ window.__ModuleLoader__.load({
             return
           }
           if (isRunShortcut(event)) {
-            if (!enabled || isActive || !selected || editing || importOpen) return
+            if (!enabled || isActive || !selected || selected.archived || editing || importOpen) return
             event.preventDefault()
             startRun()
             return
@@ -1333,6 +1617,12 @@ window.__ModuleLoader__.load({
             ...(drawerOpen ? null : { display: 'none' }),
           }
         : S.sidebar
+
+      useEffect(() => {
+        if (!selectedId) return
+        const node = lineRefs.current.get(selectedId)
+        if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'nearest' })
+      }, [selectedId, filter])
 
       useEffect(() => {
         const node = outputRef.current
@@ -1480,6 +1770,10 @@ window.__ModuleLoader__.load({
                       'div',
                       {
                         key: script.id,
+                        ref: (node) => {
+                          if (node) lineRefs.current.set(script.id, node)
+                          else lineRefs.current.delete(script.id)
+                        },
                         style: { ...S.scriptItem, ...(script.id === selectedId ? S.scriptItemActive : null) },
                         onClick: () => selectScript(script.id),
                         onKeyDown: (event) => {
@@ -1643,19 +1937,12 @@ window.__ModuleLoader__.load({
                       'div',
                       { style: outputHeadStyle },
                       h('span', null, '输出'),
+                      output.dropped > 0 ? h('span', { style: S.hint }, `已省略前 ${output.dropped} 字`) : null,
                       h('div', { style: S.grow }),
                       active?.bytes ? h('span', null, `stdout ${active.bytes.stdout ?? 0} B · stderr ${active.bytes.stderr ?? 0} B`) : null,
                       active?.truncated ? h('span', { style: { color: 'var(--dsw-alias-danger, #c62828)' } }, '已截断') : null,
                     ),
-                    h(
-                      'pre',
-                      { ref: outputRef, style: outputStyle, onScroll: onOutputScroll },
-                      output.length === 0
-                        ? h('span', { style: { opacity: 0.45 } }, isActive ? '等待输出…' : '尚未运行。')
-                        : output.map((entry, index) =>
-                            h('span', { key: index, style: entry.stream === 'stderr' ? { color: 'var(--dsw-alias-danger, #c62828)' } : null }, entry.text),
-                          ),
-                    ),
+                    h(OutputView, { state: output, style: outputStyle, innerRef: outputRef, onScroll: onOutputScroll, isActive }),
                   ),
                   h(
                     'div',
@@ -1760,6 +2047,15 @@ window.__ModuleLoader__.load({
         appendOutput,
         statusLabel,
         formatDuration,
+        pickLatestRunning,
+        pickActiveRun,
+        shouldAcceptEvent,
+        streamUrl,
+        nextReconnectDelay,
+        isRetryableError,
+        mergeLastValues,
+        reconcileValues,
+        byteLength,
       },
       apply(ctx) {
         ctx.slots.inject('sidebar.panellist', () =>
