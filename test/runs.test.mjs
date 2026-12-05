@@ -203,3 +203,111 @@ test('runs: 重启后残留 running 变 failed/orphaned', async () => {
   assert.equal(recovered.status, 'failed')
   assert.equal(recovered.reason, 'orphaned')
 })
+
+test('runs: 观测输出超过 hardKillBytes 记 killed/output-limit 并停止落盘', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'sr-limit-'))
+  const { settings } = normalizeSettings({})
+  // 绕开 normalizeSettings 的 1MB 下限，测试用 16KB 阈值。
+  settings.runs.hardKillBytes = 16 * 1024
+  const manager = new RunManager({
+    dir: path.join(root, 'runs'),
+    settings,
+    spawn: spawnReal,
+    log: { info() {}, warn() {}, error() {} },
+  })
+  await manager.ready
+
+  const script = scriptFor(
+    "const b = 'x'.repeat(64 * 1024); for (let i = 0; i < 8; i += 1) process.stdout.write(b)",
+  )
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  const meta = await waitTerminal(manager, runId)
+  assert.equal(meta.status, 'killed')
+  assert.equal(meta.reason, 'output-limit')
+  assert.equal(meta.truncated, true)
+  const log = await readFile(path.join(manager.dir, runId, 'stdout.log'))
+  assert.ok(log.length < 64 * 1024, `日志 ${log.length} 字节，应在阈值附近停止写入`)
+})
+
+test('runs: 阈值以下的输出正常退出，不被误杀', async () => {
+  const { manager } = await makeManager()
+  const script = scriptFor("process.stdout.write('y'.repeat(512 * 1024))")
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  const meta = await waitTerminal(manager, runId)
+  assert.equal(meta.status, 'exited')
+  assert.equal(meta.exitCode, 0)
+  assert.equal(meta.truncated, false)
+  assert.equal(meta.bytes.stdout, 512 * 1024)
+})
+
+test('runs: index 落盘防抖，连续迁移不逐次重写', async () => {
+  const { manager } = await makeManager()
+  const original = manager.persistIndex.bind(manager)
+  let writes = 0
+  manager.persistIndex = () => {
+    writes += 1
+    return original()
+  }
+  const script = scriptFor('console.log(1)')
+  const { runId } = await manager.create({ script, argv: script.command, values: {} })
+  await waitTerminal(manager, runId)
+  await manager.flushPersist()
+  assert.ok(writes <= 3, `一次 run 只该合并写几次索引，实际 ${writes} 次`)
+})
+
+test('runs: 启动时扫描目录补齐 index 漏掉的 run', async () => {
+  const { mkdir, writeFile } = await import('node:fs/promises')
+  const root = await mkdtemp(path.join(tmpdir(), 'sr-heal-'))
+  const runsDir = path.join(root, 'runs')
+  const { settings } = normalizeSettings({})
+  const make = () =>
+    new RunManager({ dir: runsDir, settings, spawn: spawnReal, log: { info() {}, warn() {}, error() {} } })
+
+  const first = make()
+  await first.ready
+  const script = scriptFor('console.log(1)')
+  const { runId } = await first.create({ script, argv: script.command, values: {} })
+  await waitTerminal(first, runId)
+  await first.flushPersist()
+
+  // 模拟索引落后：目录里有 meta，但 index.json 还没写进去。
+  const strayId = 'r-20260101T000000-dead'
+  await mkdir(path.join(runsDir, strayId), { recursive: true })
+  await writeFile(
+    path.join(runsDir, strayId, 'meta.json'),
+    JSON.stringify({
+      runId: strayId,
+      scriptId: 'x',
+      scriptName: 'x',
+      argv: [process.execPath, '-e', ''],
+      cwd: process.cwd(),
+      status: 'exited',
+      exitCode: 0,
+      queuedAt: '2026-01-01T00:00:00.000Z',
+      startedAt: '2026-01-01T00:00:01.000Z',
+      endedAt: '2026-01-01T00:00:02.000Z',
+      durationMs: 1000,
+      bytes: { stdout: 0, stderr: 0 },
+      truncated: false,
+    }),
+    'utf8',
+  )
+
+  const second = make()
+  await second.ready
+  assert.ok(second.get(runId), 'index 里的 run 应保留')
+  assert.ok(second.get(strayId), '目录里多出来的 run 应被补回')
+})
+
+test('runs: 索引写盘不阻塞队列启动', async () => {
+  const { manager } = await makeManager({ runs: { maxConcurrent: 1, queueLimit: 4 } })
+  manager.persistIndex = () => new Promise(() => {})
+  const slow = scriptFor('setTimeout(() => {}, 150)')
+  const first = await manager.create({ script: slow, argv: slow.command, values: {} })
+  const quick = scriptFor('console.log(2)')
+  const second = await manager.create({ script: quick, argv: quick.command, values: {} })
+  await waitTerminal(manager, first.runId)
+  const meta = await waitTerminal(manager, second.runId)
+  assert.equal(meta.status, 'exited')
+  assert.equal(meta.exitCode, 0)
+})

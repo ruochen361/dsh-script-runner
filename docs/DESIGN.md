@@ -344,7 +344,7 @@ queued ──start──> running ──exit──────> exited
   registry.json
   settings.json
   runs/
-    index.json                 # RunMeta[] 倒序，最近 200 条；损坏时从目录重建
+    index.json                 # RunMeta[] 倒序，最近 200 条；写盘 100ms 防抖，损坏/落后时从目录重建补齐
     <runId>/meta.json
     <runId>/stdout.log         # 已解码 utf8 文本
     <runId>/stderr.log
@@ -354,7 +354,7 @@ queued ──start──> running ──exit──────> exited
 - 保留最近 200 条 run；总量上限 1GB，超出按最旧整条删（先删 log 再删 meta 再删 index 项，任何一步失败跳过该条）。
 - 单流落盘上限 16MB，超出即停止写入并置 `truncated.<stream>=true`，输出面板显示「后续输出未保留」；但**读端要继续 `resume()` 丢弃**（`pause()` 会用背压把子进程卡死，表现成「脚本卡住」）。单 run 累计输出超 `runs.hardKillBytes`（默认 256MB）就 `terminate()` 记 `killed/output-limit`——否则一条 `yes` 能同时烧穿 CPU 和磁盘。
 - 目录权限：`0o700`；不写进仓库、不进会话日志。
-- 写 `meta.json` 必须在 `index.json` 之前，读取以 `meta.json` 为准。
+- 写 `meta.json` 必须在 `index.json` 之前，读取以 `meta.json` 为准；`index.json` 写盘 100ms 防抖（启动与关闭时 `flushPersist()` 强制落盘），启动扫描目录把索引漏掉的 run 补回来。
 
 ### 4.8 配置 settings.json
 
@@ -557,9 +557,9 @@ P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 
 - [ ] 运行中 kill：进程树消失（含脚本自己 `Start-Process` 起的后台进程），历史记 `killed/manual`，半截输出可重放。
 - [ ] 脚本能读到 `$env:PATH`、`$env:HOME`，读不到 `$env:DSH_HOME`（被清洗）；manifest 里显式写的 `OPENAI_API_KEY` 在子进程里能读到（显式转发生效）。
 - [ ] 运行中订阅：读到当前末尾不 `end`，新输出到来自动续上；已结束的 run 用 `from=0` 读完整段并收到 `end`。
-- [ ] 带 query 的路由全部命中（`/stream?runId=&from=`、`/runs?before=`、`/scripts?audience=`），且 `/stream` 的响应头是 `text/event-stream`、**没有** `content-encoding`（gzip 没插进来）。
+- [ ] 带 query 的路由全部命中（`/stream?runId=&fromStdout=&fromStderr=`、`/runs?before=`、`/scripts?audience=`），且 `/stream` 的响应头是 `text/event-stream`、**没有** `content-encoding`（gzip 没插进来）。
 - [ ] 同一 `(kind, path)` 重复注册抛出的错误被接住并记日志，插件不会因此起不来。
-- [ ] `yes` 类脚本跑到 256MB 被打断，历史记 `killed/output-limit`，磁盘不爆。
+- [ ] `yes` 类脚本的观测输出超过 `runs.hardKillBytes`（默认 256MB）被打断，历史记 `killed/output-limit`；落盘仍受 16MB/流限制，磁盘不爆。
 - [ ] 10MB 输出跑满 30s：页面不白屏、滚动不卡死，超过 40 万字符后有「已省略前 N 字」提示、内存不随输出线性增长（P6）。
 - [ ] 同一个打印中文的 `.ps1`，在「终端启动的 DSH」（子进程有控制台 → GBK）与「GUI 启动的 DSH」（无控制台 → UTF-8）两种宿主下，页面都显示「中文」，不是方块或替换符。
 - [ ] 一个先输出 50KB ASCII、再输出中文的脚本，`auto` 在中文出现时判对编码，且前半段不重复、不丢字节。

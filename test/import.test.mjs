@@ -44,8 +44,7 @@ test('扫描: 坏目录报 400', async () => {
   await assert.rejects(() => scanWorkspace({}), (error) => error.status === 400)
 })
 
-test('扫描快照: put/get、TTL 过期与容量淘汰', () => {
-  let clock = 0
+test('扫描快照: put/get、TTL 过期与容量淘汰', () => {  let clock = 0
   const store = createScanStore({ ttlMs: 100, maxEntries: 2, now: () => clock })
   const first = store.put(['a.py', 'b.py'])
   assert.deepEqual([...store.get(first)].sort(), ['a.py', 'b.py'])
@@ -61,4 +60,20 @@ test('扫描快照: put/get、TTL 过期与容量淘汰', () => {
   assert.equal(store.get(second), null)
   assert.ok(store.get(third).has('d.py'))
   assert.ok(store.get(fourth).has('e.py'))
+})
+
+test('扫描: 大量文件按路径稳定排序、推断结果对齐', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sr-import-many-'))
+  const names = []
+  for (let index = 1; index <= 20; index += 1) {
+    const name = `s${String(index).padStart(2, '0')}.py`
+    names.push(name)
+    await writeFile(path.join(root, name), `print(${index})`)
+  }
+  const { candidates, truncated } = await scanWorkspace({ dir: root, depth: 1 })
+  assert.equal(truncated, false)
+  assert.equal(candidates.length, 20)
+  assert.deepEqual(candidates.map((candidate) => path.basename(candidate.path)), names)
+  assert.ok(candidates.every((candidate) => candidate.name && candidate.command && Array.isArray(candidate.params)))
+  await rm(root, { recursive: true, force: true })
 })
