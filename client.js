@@ -866,7 +866,7 @@ window.__ModuleLoader__.load({
                 placeholder: '要扫描的目录，例如 F:\\projects\\demo',
                 value: dir,
                 onChange: (event) => setDir(event.target.value),
-                onKeyDown: (event) => event.key === 'Enter' && !isComposingEvent(event) && scan(),
+                onKeyDown: (event) => event.key === 'Enter' && !isComposingEvent(event) && !scanning && scan(),
               }),
               h(
                 'select',

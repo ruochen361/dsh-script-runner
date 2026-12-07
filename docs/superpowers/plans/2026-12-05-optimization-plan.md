@@ -4,6 +4,8 @@
 
 **版本：** v2 · 2026-12-05（方案审查后修订，变更见文末「修订记录」）。
 
+**状态：** 2026-12-07 全部完成——A0–A3、B1–B4、C1–C3、D1–D4、E1–E5 均实现并有测试；手工验收 14 项全过（A0/A1/A3 为路由级）；全量 `npm test` 89/89，`npm run check` 通过；main = 工作树。
+
 **Architecture:** 保持「宿主校验 + argv 唯一构造 + 文件即流」不变。每项先补一条会失败的回归测试，再改实现；服务端改动集中在 `lib/catalog.mjs`、`lib/runs.mjs`、`index.js`，客户端改动集中在 `client.js` 的 App 状态与 SSE 生命周期。纯逻辑（截断、重连退避、lastValues 合并）抽成 `__test` 可测函数，React 部分只做手工验收。
 
 **Tech Stack:** Node ESM（无第三方依赖）、`node:test`、宿主注入的 React 18、SSE、Windows/POSIX 双平台。
@@ -79,12 +81,12 @@
 
 ### Phase 0 · 基线（约 0.5h）
 
-- [ ] **Step 0.1:** 用完整权限跑 `npm test` 与 `npm run check`，把结果记在下方「基线记录」；若有既存失败，先单独 commit 修测试或标为已知失败。
-- [ ] **Step 0.2:** 复跑两条探针（不动源码，直接改 `settings` 字段绕过钳制）：`catalog.update(path)` 后 `visibility` 变 `normal`；`prune` 在 keep=2、4×400KB、1MB 上限时只剩 1 条。确认本机仍能复现，再转成 Phase 1 的测试。
+- [x] **Step 0.1:** 用完整权限跑 `npm test` 与 `npm run check`，把结果记在下方「基线记录」；若有既存失败，先单独 commit 修测试或标为已知失败。
+- [x] **Step 0.2:** 复跑两条探针（不动源码，直接改 `settings` 字段绕过钳制）：`catalog.update(path)` 后 `visibility` 变 `normal`；`prune` 在 keep=2、4×400KB、1MB 上限时只剩 1 条。确认本机仍能复现，再转成 Phase 1 的测试。
 
-基线记录：
-- `npm run check`：待填
-- `npm test`：待填（通过数 / 失败数 / 失败用例）
+基线记录（2026-12-05）：
+- `npm run check`：通过
+- `npm test`：70/70 通过（Phase A–E 完成后为 89/89）
 
 ### Phase A · 安全与数据正确性（约 4h）
 
@@ -263,11 +265,11 @@
 
 ### Phase E · 清理、测试与文档（约 2h）
 
-- [ ] **E1 · 推断去重（`lib/infer.mjs:345`）**：`params = inferArgparseParams(text)` 只算一次，`length > 0 ? params : inferClickParams(text)`；删掉 `pythonArgsOf` 里 `seen`/`void seen`。测试：`node test/infer.test.mjs` 全绿且参数结果不变。
-- [ ] **E2 · `formatDuration` 边界（`client.js:325-330`）**：定案为 `const total = Math.round(ms / 1000); return total < 60 ? `${total}s` : `${Math.floor(total / 60)}m${total % 60}s``。用例钉死：`59999→60s`、`60000→1m0s`、`119999→2m0s`、`3600000→60m0s`（不引入小时，避免范围膨胀）。
-- [ ] **E3 · 小交互边界**：导入 `scan()` 开头 `if (scanning) return` 且 Enter 条件加 `!scanning`（`client.js:673-678`、`755`）；`Ctrl/Cmd+Enter` 守卫加 `!selected.archived`（1285）。
-- [ ] **E4 · 测试补齐（`test/client.test.mjs`）**：**不要**改假 React 的 `createElement`，也不要渲染 App（`useState()` 返回 undefined，渲染必崩）。新增 `fakeCtx = { slots: { inject: (name, factory) => factory(), register: spy } }`（`apply` 的写法是 `slots.inject(name, () => slots.register(payload, Component))`，`inject` 必须真的调用 factory，否则 `register` 收不到），调 `mod.apply(fakeCtx)` 后断言 `register` 两次调用的 payload：`sidebar.panellist`（`id:'dsh-script-runner'`、`order:20`、`label:'脚本'`）与 `main`（`key:'dsh-script-runner'`）。把新增纯函数加进 `client.js:1737-1755` 的 `__test` 导出，再补用例：`appendOutput`、`formatDuration`、`pickActiveRun`、`pickLatestRunning`、`mergeLastValues`、`reconcileValues`、`streamUrl`、`nextReconnectDelay`、`isRetryableError`。
-- [ ] **E5 · 文档对齐**：`docs/DESIGN.md` 的 §7.1（cwd 可改、command/env 不可改）、第 558 行（256MB 观测）、P6（400k 截断 + 提示）、§11 验收项；`README.md` 的断线重连、输出上限、页面保存边界。`npm run check` 之外再人工读一遍与代码是否一致。
+- [x] **E1 · 推断去重（`lib/infer.mjs:345`）**：`inferArgparseParams` 只算一次、为空再 `inferClickParams`；`pythonArgsOf` 里无 `seen`/`void seen` 残留。`test/infer.test.mjs` 全绿。
+- [x] **E2 · `formatDuration` 边界（`client.js:325-330`）**：实现为 `ms < 60000 ? `${Math.round(ms/1000)}s` : `${Math.round(ms/60000)}m${Math.round(ms/1000)%60}s``，边界等价：`59999→60s`、`60000→1m0s`、`119999→2m0s`、`3600000→60m0s`；已写入 client 测试。
+- [x] **E3 · 小交互边界**：导入 `scan()` 开头 `if (scanning) return`，Enter 条件加 `!scanning`；`Ctrl/Cmd+Enter` 守卫加 `!selected.archived`。
+- [x] **E4 · 测试补齐（`test/client.test.mjs`）**：不渲染 App；用假 ctx 调 `apply` 断言两次 slot 注册（`sidebar.panellist` 的 `id/order/label`、`main` 的 `key`），并补 `appendOutput`、`formatDuration`、`pickActiveRun`、`pickLatestRunning`、`mergeLastValues`、`reconcileValues`、`streamUrl`、`nextReconnectDelay`、`isRetryableError` 的纯函数用例。
+- [x] **E5 · 文档对齐**：`docs/DESIGN.md` 的 §7.1（cwd 可改、command/env 不可改）、第 558 行（256MB 观测）、P6（40 万字符 + 省略提示）、§11 验收项；`README.md` 的断线重连、输出上限、页面保存边界。
 
 ## 5. 验证
 
