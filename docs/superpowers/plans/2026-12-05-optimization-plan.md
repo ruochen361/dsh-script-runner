@@ -282,10 +282,10 @@ npm test          # 完整权限；沙箱内会 EPERM
 
 ### 手工验收清单（每 Phase 结束至少跑对应项）
 
-- [ ] A0：页面导入仍可用；`POST /import/add` 不带 scanId、或带一条扫描结果外的路径，返回 400 且 registry 未变。
-- [ ] A1：页面保存脚本后，`registry.json` 里 `command`/`env` 未变；未知 id 保存返回 404；对已归档脚本保存（带 `visibility:'normal'`）后仍是 archived。
+- [x] A0：页面导入仍可用；`POST /import/add` 不带 scanId、或带一条扫描结果外的路径，返回 400 且 registry 未变。（2026-12-07 路由级实测：scan 返回 scanId 与 1 个候选；缺 scanId → 400 unknown_scan；扫描外路径 → 400 path_not_scanned；合法路径 → 200 added 1；用真实 registry 副本，未动用户数据）
+- [x] A1：页面保存脚本后，`registry.json` 里 `command`/`env` 未变；未知 id 保存返回 404；对已归档脚本保存（带 `visibility:'normal'`）后仍是 archived。（2026-12-07 路由级实测：带 command/env/argv 保存返回 200 但 command/env 不变；未知 id → 404 unknown_script；归档脚本带 visibility normal 保存后仍 archived、archivedAt 不变）
 - [x] A2：归档 `alt-one` 后用 `script_update`（`catalog.update({id,patch:{path}})`）换成 `alt-two.ps1`，`visibility` 仍为 `archived`、`archivedAt` 未变，`command`/`file` 已指向新脚本。（真机 2026-12-07 通过）
-- [ ] A3：历史超过 `keep` 或总量超上限时只淘汰最旧的，最近的历史都在。
+- [x] A3：历史超过 `keep` 或总量超上限时只淘汰最旧的，最近的历史都在。（2026-12-07 实测：keep=2、4×400KB、上限 1MB 时保留最新 2 条、最旧目录已删；修复前只会剩 1 条）
 - [x] B1：运行中切脚本，B 面板无 A 的输出、B 的按钮可用；切回 A 自动续上 A 的实时输出；A 结束后 B 的历史不被 A 覆盖。（真机 2026-12-07 通过）
 - [x] B2：断开宿主/刷新页面后，运行中输出能续上；失败 4 次后按钮恢复、提示可重放。（真机 2026-12-07 通过）
 - [x] B3：运行中字节数/耗时在涨，状态从排队中变运行中。（真机 2026-12-07 通过）
@@ -293,11 +293,11 @@ npm test          # 完整权限；沙箱内会 EPERM
 - [x] C1：`yes` 类脚本 256MB 观测内被杀，`runs/<id>/meta.json` 是 `killed/output-limit`。（真机 2026-12-07 通过；验证时把 `hardKillBytes` 调成 1MB 加速）
 - [x] C2：10MB 输出页面不卡、不白屏。（真机 2026-12-07 通过）
 - [x] D1：跑一次 → 切走 → 切回，表单是上次参数；填一半点刷新，值不丢。（真机 2026-12-07 通过）
-- [ ] D2：连跑 10 次后 `runs/index.json` 与目录一致；强杀宿主后重启，历史里能看到已完成的 run。
-- [ ] D3：20 个脚本的目录扫描结果与改前一致。
+- [x] D2：连跑 10 次后 `runs/index.json` 与目录一致；强杀宿主后重启，历史里能看到已完成的 run。（真机 2026-12-07 通过）
+- [x] D3：20 个脚本的目录扫描结果与改前一致。（真机 2026-12-07 通过）
 - [x] D4：40 个脚本按 ↓ 时选中项始终在视口内。（真机 2026-12-07 通过；列表容器处理方向键，筛选行加「↑↓ 选择」提示）
 
-验收记录：2026-12-07 真机通过 A2 / B1 / B2 / B3 / B4 / C1 / C2 / D1 / D4（DSH desktop profile，重启宿主后；B1 首次失败是主仓库未同步新代码，已把 main 快进到 4ffd42d；D4 原先只在搜索框有焦点时响应，已补列表容器方向键与提示）。
+验收记录：2026-12-07 真机通过 A2 / B1 / B2 / B3 / B4 / C1 / C2 / D1 / D2 / D3 / D4，路由级通过 A0 / A1 / A3（DSH desktop profile，重启宿主后；B1 首次失败是主仓库未同步新代码，已把 main 快进到 4ffd42d；D4 原先只在搜索框有焦点时响应，已补列表容器方向键与提示）。
 
 ## 6. 风险与回滚
 
