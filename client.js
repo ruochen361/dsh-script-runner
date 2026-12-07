@@ -1759,10 +1759,21 @@ window.__ModuleLoader__.load({
                 },
                 '已归档',
               ),
+              h('span', { style: { ...S.hint, marginLeft: 'auto', alignSelf: 'center' } }, '↑↓ 选择'),
             ),
             h(
               'div',
-              { style: S.scriptList },
+              {
+                style: S.scriptList,
+                tabIndex: 0,
+                'aria-label': '脚本列表，方向键选择',
+                onKeyDown: (event) => {
+                  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+                  event.preventDefault()
+                  const ids = filtered.map((script) => script.id)
+                  setSelectedId((current) => stepSelection(ids, current, event.key === 'ArrowDown' ? 1 : -1))
+                },
+              },
               filtered.length === 0
                 ? h('div', { style: S.empty }, loading ? '正在读取脚本清单…' : showArchived ? '没有归档的脚本。' : '还没有脚本。点上方「从工作区导入」，或让 Agent 用 script_add 入库。')
                 : filtered.map((script) =>
