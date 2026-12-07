@@ -1,6 +1,6 @@
 {
   "name": "dsh-script-runner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Register local scripts as buttons: parameters, live output, replayable run history — shared by you and the agent.",
   "type": "module",
   "main": "index.js",
@@ -29,6 +29,14 @@
     "script-runner",
     "automation"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ruochen361/dsh-script-runner.git"
+  },
+  "homepage": "https://github.com/ruochen361/dsh-script-runner#readme",
+  "bugs": {
+    "url": "https://github.com/ruochen361/dsh-script-runner/issues"
+  },
   "engines": {
     "dsh": ">=0.2.3-alpha.2 <0.3.0",
     "node": ">=20"
