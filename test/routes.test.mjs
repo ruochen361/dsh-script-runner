@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -128,6 +128,12 @@ async function setup(settings = null) {
             visibility: 'agent-only',
           },
           {
+            id: 'multi',
+            name: 'Multi',
+            command: [process.execPath, '-e', "console.log('line-one\\nline-two\\nline-three')"],
+            cwd: process.cwd(),
+          },
+          {
             id: 'long-run',
             name: 'Long',
             command: [process.execPath, '-e', 'setInterval(() => {}, 1000)'],
@@ -178,10 +184,10 @@ test('路由: 清单、audience 过滤与问题透出', async () => {
   const { routes } = await setup()
   const page = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=page' })
   assert.equal(page.statusCode, 200)
-  assert.deepEqual(page.json.scripts.map((item) => item.id), ['hello', 'long-run'])
+  assert.deepEqual(page.json.scripts.map((item) => item.id), ['hello', 'multi', 'long-run'])
   assert.equal(page.json.scripts[0].lastValues, null)
   const agent = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=agent' })
-  assert.deepEqual(agent.json.scripts.map((item) => item.id), ['hello', 'hidden-agent', 'long-run'])
+  assert.deepEqual(agent.json.scripts.map((item) => item.id), ['hello', 'hidden-agent', 'multi', 'long-run'])
   assert.ok(Array.isArray(agent.json.problems))
   assert.equal(page.json.settings.enabled, true)
   assert.equal(page.json.settings.form.rememberLast, true)
@@ -192,7 +198,7 @@ test('路由: settings.enabled=false 时只读，GET 仍可用', async () => {
 
   const page = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=page' })
   assert.equal(page.statusCode, 200)
-  assert.deepEqual(page.json.scripts.map((item) => item.id), ['hello', 'long-run'])
+  assert.deepEqual(page.json.scripts.map((item) => item.id), ['hello', 'multi', 'long-run'])
   assert.equal(page.json.settings.enabled, false)
 
   const missing = await call(routes, '/dsh-script-runner/run', { url: '/dsh-script-runner/run?id=r-20000101T000000-zzzz' })
@@ -383,4 +389,40 @@ test('路由: 导入只接受本次扫描出现过的路径', async () => {
   assert.equal(ok.json.added.length, 1)
 
   await rm(dir, { recursive: true, force: true })
+})
+
+test('路由: fromStdout 落在行中间时从下一行开始', async () => {
+  const { routes, dataDir } = await setup()
+  const started = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId: 'multi' }),
+  })
+  assert.equal(started.statusCode, 202)
+  const { runId } = started.json
+
+  let status = 'queued'
+  for (let attempt = 0; attempt < 100 && status !== 'exited'; attempt += 1) {
+    const detail = await call(routes, '/dsh-script-runner/run', { url: `/dsh-script-runner/run?id=${runId}` })
+    status = detail.json.run.status
+    if (status !== 'exited') await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(status, 'exited')
+
+  const log = await readFile(path.join(dataDir, 'runs', runId, 'stdout.log'), 'utf8')
+  const offset = log.indexOf('ine-two')
+  assert.ok(offset > 0, `日志内容：${JSON.stringify(log)}`)
+
+  const streamed = await call(routes, '/dsh-script-runner/stream', {
+    url: `/dsh-script-runner/stream?runId=${runId}&fromStdout=${offset}`,
+  })
+  assert.equal(streamed.statusCode, 200)
+  const texts = streamed.text
+    .split('\n\n')
+    .filter((frame) => frame.startsWith('event: text'))
+    .map((frame) => JSON.parse(frame.split('\n')[1].slice(6)).text)
+  assert.ok(texts.length > 0)
+  assert.ok(texts[0].startsWith('line-three'), `实际开头：${JSON.stringify(texts[0].slice(0, 16))}`)
+  assert.equal(texts[0].includes('\uFFFD'), false)
 })

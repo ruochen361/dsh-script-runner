@@ -298,7 +298,7 @@ data: {}
 - 连接上限 32；v0.1 不检测慢客户端写缓冲，断线由客户端兜底：网络错误/5xx 按 0.5/1/2/4s 退避重连，最多 4 次；`400/404/415/429` 不重试，直接提示。
 - **重连不用浏览器自带的 `Last-Event-ID`**：客户端自己 `abort()` 后带最新 `fromStdout`/`fromStderr` 重开，否则 offset 会丢（`dsh-attention-hub` 的同一教训）。
 - **什么时候才 `end`**：每轮读到文件末尾后看 run 状态——`queued/running` 就停在这一轮等新字节（100ms 后再看），只有 `exited/killed/failed` **且** `offset >= size` 才发 `end` 并关闭，客户端随后不再重连。不能凭「读到 EOF」就 end，运行中的脚本随时会再写。
-- `fromStdout`/`fromStderr` 大于当前文件 size（日志被淘汰或截断）：从当前 size 起继续，先补一帧 `status` 说明 `truncated`，不报错、不回退到 0。
+- `fromStdout`/`fromStderr` 大于当前文件 size（日志被淘汰或截断）：从当前 size 起继续，先补一帧 `status` 并附 `note` 说明，不报错、不回退到 0。
 - 历史重放走同一条路：已结束的 run 用 `from=0`，读到末尾自然 `end`。
 - **`Content-Type: text/event-stream` 必须在第一次 `write()` 之前设好**：DSH 的 webServer 内置 gzip 中间件（`compression: 'gzip'` 时生效），它的 filter 对 `text/event-stream` 返回 false、本意是不压 SSE，但判断发生在首次写/flush 那一刻——先 write 再 setHeader 就会被压，`res.flush()` 也救不回来，页面表现是「一直转圈没有字」。
 

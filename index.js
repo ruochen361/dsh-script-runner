@@ -161,6 +161,29 @@ async function readLogChunk(file, offset, maxBytes = SSE_CHUNK) {
   }
 }
 
+/** 起始偏移落在行中间时向后对齐到下一个换行之后（最多扫描 4KB），避免重放/续传从半行开始。 */
+async function alignToLineStart(file, offset, maxScan = 4096) {
+  if (!Number.isFinite(offset) || offset <= 0) return 0
+  let handle
+  try {
+    handle = await open(file, 'r')
+  } catch (error) {
+    if (error.code === 'ENOENT') return offset
+    throw error
+  }
+  try {
+    const info = await handle.stat()
+    if (offset >= info.size) return offset
+    const length = Math.min(maxScan, info.size - offset)
+    const buffer = Buffer.alloc(length)
+    const { bytesRead } = await handle.read(buffer, 0, length, offset)
+    const index = buffer.subarray(0, bytesRead).indexOf(0x0a)
+    return index >= 0 ? offset + index + 1 : offset
+  } finally {
+    await handle.close()
+  }
+}
+
 function clampByteLimit(value, fallback, min = 1024) {
   const number = Number(value)
   if (!Number.isFinite(number)) return fallback
@@ -593,6 +616,9 @@ export function apply(ctx) {
           offsets[stream] = sizes[stream]
           send('status', { ...meta, note: 'from 超出日志末尾，已从末尾继续' })
         }
+      }
+      for (const stream of ['stdout', 'stderr']) {
+        offsets[stream] = await alignToLineStart(path.join(dataRoot(), 'runs', runId, `${stream}.log`), offsets[stream])
       }
       let lastStatus = meta.status
       try {

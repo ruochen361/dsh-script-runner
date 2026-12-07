@@ -210,3 +210,27 @@ test('表单: 记住上次值只合并非空值，保存后参数增删对齐', 
   }
   assert.deepEqual(reconcileValues(paramScript, { a: 'x', gone: 9 }), { a: 'x', b: 2 })
 })
+
+test('运行页: 注册 panellist 与 main 两个 slot', () => {
+  const injected = []
+  const registered = []
+  const ctx = {
+    slots: {
+      inject(name, callback) {
+        injected.push(name)
+        callback()
+      },
+      register(options, component) {
+        registered.push({ options, component })
+        return () => {}
+      },
+    },
+  }
+  mod.apply(ctx)
+  assert.deepEqual(injected, ['sidebar.panellist', 'main'])
+  assert.equal(registered.length, 2)
+  assert.deepEqual(registered[0].options, { name: 'sidebar.panellist', id: 'dsh-script-runner', order: 20, label: '脚本' })
+  assert.equal(typeof registered[0].component, 'function')
+  assert.deepEqual(registered[1].options, { name: 'main', key: 'dsh-script-runner' })
+  assert.equal(typeof registered[1].component, 'function')
+})
