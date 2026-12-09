@@ -1,6 +1,6 @@
 {
   "name": "dsh-script-runner",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Register local scripts as buttons: parameters, live output, replayable run history — shared by you and the agent.",
   "type": "module",
   "main": "index.js",
@@ -42,7 +42,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test test/argv.test.mjs test/utf8.test.mjs test/registry.test.mjs test/settings.test.mjs test/runs.test.mjs test/routes.test.mjs test/infer.test.mjs test/catalog.test.mjs test/import.test.mjs test/tools.test.mjs test/client.test.mjs",
+    "test": "node --test test/argv.test.mjs test/utf8.test.mjs test/registry.test.mjs test/settings.test.mjs test/runs.test.mjs test/routes.test.mjs test/infer.test.mjs test/catalog.test.mjs test/import.test.mjs test/tools.test.mjs test/client.test.mjs test/examples.test.mjs",
     "check": "node --check index.js && node --check client.js"
   },
   "dsh": {
