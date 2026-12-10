@@ -1,9 +1,12 @@
 # dsh-script-runner
 
 [![npm version](https://img.shields.io/npm/v/dsh-script-runner?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-script-runner)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-script-runner?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-script-runner)
 [![dsh](https://img.shields.io/badge/dsh-0.2.3--alpha.2%20~%200.2.x-4D6BFE)](#安装)
 [![dshfind](https://dshfind.com/api/badge/ruochen361/dsh-script-runner?lang=zh)](https://dshfind.com/zh/plugins/ruochen361/dsh-script-runner?ref=badge)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+
+![登记脚本、填参数，深色终端实时输出，历史运行可回放](docs/preview.svg)
 
 把本机脚本变成带参数表单的按钮：填参数 → 运行 → 实时看输出 → 留下可回放的运行记录。人和 agent 共用同一个 runner。
 

@@ -38,6 +38,8 @@ npm run check     # node --check index.js client.js
 
 插件是宿主加载的：改完 `index.js`、`client.js` 或 `lib/` 后必须**完全退出 DSH 再打开**，`plugin_manager` 的 `applied` 只代表清单写入，不代表代码已重载。
 
+发版一条命令：`npm run release -- --current "一句话说明"`（版本已升好；不带 `--current` 默认升 patch）。脚本验证语法 + `npm test`、写 `docs/CHANGELOG.md`（缺失会自动建）、commit + tag，不自动 push；加 `--publish` 才发 npm，`--dry-run` 只看流程，`--skip-tests` 跳过测试（沙箱里跑不动 `node --test` 时用）。
+
 ## 硬规则
 
 - **参数只进 argv**：不拼 shell、不做引号转义；`buildArgv` 是唯一构造点

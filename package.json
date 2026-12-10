@@ -16,7 +16,7 @@
     "cordis.patch.yml",
     "lib",
     "locale/*.json",
-    "docs/DETAIL.md",
+    "docs",
     "README.md",
     "icon.svg",
     "LICENSE"
@@ -43,7 +43,8 @@
   },
   "scripts": {
     "test": "node --test test/argv.test.mjs test/utf8.test.mjs test/registry.test.mjs test/settings.test.mjs test/runs.test.mjs test/routes.test.mjs test/infer.test.mjs test/catalog.test.mjs test/import.test.mjs test/tools.test.mjs test/client.test.mjs test/examples.test.mjs",
-    "check": "node --check index.js && node --check client.js"
+    "check": "node --check index.js && node --check client.js",
+    "release": "node scripts/release.mjs"
   },
   "dsh": {
     "bundle": {
