@@ -36,7 +36,7 @@ npm run check     # node --check index.js client.js
 
 测试会启动真实子进程。在 DSH 沙箱（workspace-write）里 `node --test` 会因管道被拒而 EPERM；需要完整访问权限运行。只想快速验证不 spawn 的测试时，可以逐个文件跑（`node test/catalog.test.mjs`），单个文件不需要 test runner 的子进程。
 
-插件是宿主加载的：改完 `index.js`、`client.js` 或 `lib/` 后必须**完全退出 DSH 再打开**，`plugin_manager` 的 `applied` 只代表清单写入，不代表代码已重载。
+插件是宿主加载的。以 `link:` 装进当前 profile 时（`install_bundle` 指向本目录），改完 `index.js`、`client.js` 或 `lib/` 后对 `dsh-script-runner` 调一次 `set_plugin(enabled: true)` 会重新组合、热加载，不必重启；装机后的 profile 是本机 `desktop`，宿主版本 DSH `0.3.0-rc.1`（`engines.dsh` 用 `^0.3.0-rc.1`）。
 
 发版一条命令：`npm run release -- --current "一句话说明"`（版本已升好；不带 `--current` 默认升 patch）。脚本验证语法 + `npm test`、写 `docs/CHANGELOG.md`（缺失会自动建）、commit + tag，不自动 push；加 `--publish` 才发 npm，`--dry-run` 只看流程，`--skip-tests` 跳过测试（沙箱里跑不动 `node --test` 时用）。
 

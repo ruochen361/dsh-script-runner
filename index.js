@@ -280,6 +280,8 @@ export function apply(ctx) {
   let settings = null
   let manager = null
   let readyPromise = null
+  // 工具挂载由设置驱动的开关；tools 注入块里换成真正的同步函数。
+  let syncTools = () => {}
   // 扫描结果快照随插件实例存活；重载后旧 scanId 自然失效，页面重扫即可。
   const scanStore = createScanStore()
 
@@ -306,6 +308,7 @@ export function apply(ctx) {
       await mkdir(dataRoot(), { recursive: true, mode: 0o700 })
       const loaded = await loadSettings(settingsPath)
       settings = loaded.settings
+      syncTools()
       for (const problem of loaded.problems) log.warn(`[dsh-script-runner] ${problem}`)
       manager = new RunManager({
         dir: path.join(dataRoot(), 'runs'),
@@ -356,6 +359,7 @@ export function apply(ctx) {
     if (loaded.problems?.length || !settings) return
     settings.enabled = loaded.settings.enabled
     settings.form = loaded.settings.form
+    syncTools()
   }
 
   const scriptsHandler = async (req, res) => {
@@ -799,17 +803,47 @@ export function apply(ctx) {
   }
 
   ctx.inject(['tools'], (toolCtx) => {
-    const disposers = []
-    const register = (definition, options = {}) => {
+    // 0.3.0 起 tools.register 只收定义本身，没有 when 条件；这里自己按设置挂载：
+    // 只读工具常驻，写库/跑脚本的工具随 settings.enabled 装卸。
+    const mounted = new Map()
+    const entries = []
+
+    const isAvailable = (entry) => entry.readOnly === true || settings?.enabled !== false
+
+    const mount = (entry) => {
       try {
-        disposers.push(
-          toolCtx.tools.register(definition, {
-            when: () => options.readOnly === true || settings?.enabled !== false,
-          }),
-        )
+        mounted.set(entry.definition.name, toolCtx.tools.register(entry.definition))
       } catch (error) {
-        log.error(`[dsh-script-runner] 注册工具 ${definition.name} 失败：${error.message}`)
+        log.error(`[dsh-script-runner] 注册工具 ${entry.definition.name} 失败：${error.message}`)
       }
+    }
+
+    const unmount = (entry) => {
+      const dispose = mounted.get(entry.definition.name)
+      if (!dispose) return
+      mounted.delete(entry.definition.name)
+      try {
+        dispose()
+      } catch {
+        // 工具已经卸载。
+      }
+    }
+
+    const sync = () => {
+      for (const entry of entries) {
+        if (!isAvailable(entry)) {
+          unmount(entry)
+          continue
+        }
+        if (!mounted.has(entry.definition.name)) mount(entry)
+      }
+    }
+
+    // 设置是懒加载的：先挂上同步钩子，bootstrap 或页面刷新设置后自动对齐。
+    syncTools = sync
+
+    const register = (definition, options = {}) => {
+      entries.push({ definition, readOnly: options.readOnly === true })
     }
 
     register(
@@ -1065,14 +1099,12 @@ export function apply(ctx) {
       },
     })
 
+    sync()
+
     return () => {
-      for (const dispose of disposers.splice(0)) {
-        try {
-          dispose()
-        } catch {
-          // 工具已经卸载。
-        }
-      }
+      syncTools = () => {}
+      for (const entry of entries) unmount(entry)
+      entries.length = 0
     }
   })
 

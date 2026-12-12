@@ -2,7 +2,7 @@
 
 [![npm version](https://img.shields.io/npm/v/dsh-script-runner?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-script-runner)
 [![npm downloads](https://img.shields.io/npm/dm/dsh-script-runner?color=cb3837&logo=npm&logoColor=white)](https://www.npmjs.com/package/dsh-script-runner)
-[![dsh](https://img.shields.io/badge/dsh-0.2.3--alpha.2%20~%200.2.x-4D6BFE)](#安装)
+[![dsh](https://img.shields.io/badge/dsh-0.3.0--rc.1-4D6BFE)](#安装)
 [![dshfind](https://dshfind.com/api/badge/ruochen361/dsh-script-runner?lang=zh)](https://dshfind.com/zh/plugins/ruochen361/dsh-script-runner?ref=badge)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 

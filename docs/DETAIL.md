@@ -3,8 +3,8 @@
 ## 装到哪里
 
 - 源码仓库：`F:\dsh_plugins\dsh-script-runner`
-- 安装方式：以 `link:` 加进当前 DSH profile 的 `package.json`，再在 profile 的 `bundles` 里加 `dsh-script-runner`。装好重启生效。
-- 宿主要求：DSH `>=0.2.3-alpha.2 <0.3.0`，Node `>=20`。
+- 安装方式：`plugin_manager` 的 `install_bundle`，`target` 给本仓库的绝对目录；它会以 `link:` 写进当前 DSH profile 的 `package.json` 并加进 `bundles`。本地 link 改完代码用 `set_plugin(enabled: true)` 重新组合即可，不必重启。
+- 宿主要求：DSH `^0.3.0-rc.1`，Node `>=20`。
 
 插件本身不监听端口，只往 DSH 已有的 `webServer` 注册路由；页面通过 `slots` 挂到侧栏和 main 区域。
 

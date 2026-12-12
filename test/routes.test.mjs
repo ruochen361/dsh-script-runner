@@ -148,6 +148,7 @@ async function setup(settings = null) {
   )
 
   const routes = new Map()
+  const tools = new Map()
   const ctx = {
     logger: { info() {}, warn() {}, error() {} },
     get(name) {
@@ -156,6 +157,13 @@ async function setup(settings = null) {
     effect() {},
     inject(_deps, callback) {
       callback({
+        tools: {
+          register(definition, ...extra) {
+            if (extra.length > 0) throw new Error('tools.register 只接受一个参数')
+            tools.set(definition.name, definition)
+            return () => tools.delete(definition.name)
+          },
+        },
         webServer: {
           register(route) {
             if (routes.has(route.path)) throw new Error(`dup ${route.path}`)
@@ -168,7 +176,7 @@ async function setup(settings = null) {
   }
   const { apply } = await import('../index.js')
   apply(ctx)
-  return { routes, dataDir, home }
+  return { routes, tools, dataDir, home }
 }
 
 async function call(routes, pathname, options = {}) {
@@ -425,4 +433,19 @@ test('路由: fromStdout 落在行中间时从下一行开始', async () => {
   assert.ok(texts.length > 0)
   assert.ok(texts[0].startsWith('line-three'), `实际开头：${JSON.stringify(texts[0].slice(0, 16))}`)
   assert.equal(texts[0].includes('\uFFFD'), false)
+})
+
+test('路由: 页面刷新设置后按开关摘挂工具', async () => {
+  const { routes, tools, dataDir, home } = await setup()
+  await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts' })
+  assert.equal(tools.size, 6)
+
+  await writeFile(path.join(dataDir, 'settings.json'), JSON.stringify({ enabled: false }), 'utf8')
+  await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts' })
+  assert.ok(tools.has('script_list'))
+  assert.ok(tools.has('script_read'))
+  assert.equal(tools.has('script_run'), false)
+  assert.equal(tools.has('script_add'), false)
+
+  await rm(home, { recursive: true, force: true })
 })

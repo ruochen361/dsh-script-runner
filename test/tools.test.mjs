@@ -42,7 +42,6 @@ async function setup({ settings = null } = {}) {
     'param([Parameter(Mandatory=$true)][string]$Name, [int]$Count = 1, [switch]$Verbose)\nWrite-Output $Name\n',
   )
   const tools = new Map()
-  const toolOptions = new Map()
   const routes = new Map()
   const subprocess = { spawn: spawnReal }
   const ctx = {
@@ -60,13 +59,11 @@ async function setup({ settings = null } = {}) {
           },
         },
         tools: {
-          register(definition, options = {}) {
+          register(definition, ...extra) {
+            // 0.3.0 的注册签名只有一个参数；多传说明还在用已移除的 when 选项。
+            if (extra.length > 0) throw new Error('tools.register 只接受一个参数')
             tools.set(definition.name, definition)
-            toolOptions.set(definition.name, options)
-            return () => {
-              tools.delete(definition.name)
-              toolOptions.delete(definition.name)
-            }
+            return () => tools.delete(definition.name)
           },
         },
       }
@@ -77,7 +74,7 @@ async function setup({ settings = null } = {}) {
   }
   const { apply } = await import('../index.js')
   apply(ctx)
-  return { home, scriptFile, tools, toolOptions, routes }
+  return { home, scriptFile, tools, routes }
 }
 
 async function addNodeScript(tools, home, code, extra = {}) {
@@ -225,13 +222,34 @@ test('工具: script_run 默认立即返回，tail 有上限，参数错误不�
   await rm(home, { recursive: true, force: true })
 })
 
-test('工具: 只读模式下 list/describe/read 可用，run 被拒', async () => {
-  const { home, tools, toolOptions } = await setup({ settings: { enabled: false } })
+test('工具: 设置停用后只读工具保留，写操作工具被摘掉', async () => {
+  const { home, tools } = await setup({ settings: { enabled: false } })
+  // 设置是懒加载的：apply 时还没读到，首次调用触发 bootstrap 后按 enabled 对齐。
+  const run = tools.get('script_run')
   assert.deepEqual((await tools.get('script_list').execute({}, {})).scripts, [])
-  assert.equal(toolOptions.get('script_list').when(), true)
-  assert.equal(toolOptions.get('script_describe').when(), true)
-  assert.equal(toolOptions.get('script_read').when(), true)
-  assert.equal(toolOptions.get('script_run').when(), false)
-  await assert.rejects(() => tools.get('script_run').execute({ scriptId: 'missing' }, {}), /已在设置中停用/)
+  assert.ok(tools.has('script_list'))
+  assert.ok(tools.has('script_describe'))
+  assert.ok(tools.has('script_read'))
+  assert.equal(tools.has('script_run'), false)
+  assert.equal(tools.has('script_add'), false)
+  assert.equal(tools.has('script_update'), false)
+  // 就算手里握着停用前的定义，执行也会被设置拦住。
+  await assert.rejects(() => run.execute({ scriptId: 'missing' }, {}), /已在设置中停用/)
+  await rm(home, { recursive: true, force: true })
+})
+
+test('工具: 启用时六个工具全部挂载', async () => {
+  const { home, tools } = await setup()
+  assert.deepEqual([...tools.keys()].sort(), [
+    'script_add',
+    'script_describe',
+    'script_list',
+    'script_read',
+    'script_run',
+    'script_update',
+  ])
+  // 触发 bootstrap 后再对齐一次，启用状态下不应被误摘。
+  assert.deepEqual((await tools.get('script_list').execute({}, {})).scripts, [])
+  assert.equal(tools.size, 6)
   await rm(home, { recursive: true, force: true })
 })
