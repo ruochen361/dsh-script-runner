@@ -21,6 +21,9 @@ window.__ModuleLoader__.load({
     const EMPTY_OUTPUT = { entries: [], dropped: 0 }
     const IMPORT_DIR_KEY = 'dsh-script-runner.import-dir'
     const NARROW_WIDTH = 760
+    const DIAGNOSTIC_BYTE_BUDGET = 4096
+    const DIAGNOSTIC_TAIL_BYTES = 4096
+    const DIAGNOSTIC_VALUE_BYTES = 256
 
     const mono = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
     const isMacPlatform = (() => {
@@ -343,6 +346,117 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function isDiagnosableRun(run) {
+      if (!run || typeof run !== 'object') return false
+      if (run.status === 'failed' || run.status === 'killed') return true
+      if (run.status === 'exited') return run.exitCode !== 0
+      return false
+    }
+
+    function diagnosticOffsets(meta, tailBytes = DIAGNOSTIC_TAIL_BYTES) {
+      const bytes = meta?.bytes ?? {}
+      const start = (value) => Math.max(0, Math.floor(Number(value) || 0) - tailBytes)
+      return { stdout: start(bytes.stdout), stderr: start(bytes.stderr) }
+    }
+
+    function clampTextBytes(value, maxBytes) {
+      const text = value === null || value === undefined ? '' : String(value)
+      if (!text || byteLength(text) <= maxBytes) return text
+      const bytes = new TextEncoder().encode(text)
+      let end = Math.max(0, maxBytes - 3)
+      // 不把多字节字符切一半：回退到字符起始字节为止。
+      while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1
+      return new TextDecoder().decode(bytes.subarray(0, end)) + '…'
+    }
+
+    function tailTextBytes(value, maxBytes) {
+      const text = value === null || value === undefined ? '' : String(value)
+      if (!text) return ''
+      const limit = Math.max(0, Math.floor(maxBytes))
+      if (byteLength(text) <= limit) return text
+      const bytes = new TextEncoder().encode(text)
+      let start = Math.max(0, bytes.length - limit)
+      // 从字符边界开始解码，尾部不会出现替换符。
+      while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start += 1
+      return new TextDecoder().decode(bytes.subarray(start))
+    }
+
+    function diagnosticTailNotice(rawTail, keptTail, totalBytes) {
+      const rawBytes = byteLength(rawTail)
+      const keptBytes = byteLength(keptTail)
+      const reported = Number(totalBytes)
+      const total = Number.isFinite(reported) ? Math.max(reported, rawBytes) : rawBytes
+      if (total <= keptBytes) return ''
+      return `…（已截断，共 ${total} 字节，仅保留末尾 ${keptBytes} 字节；其余用 script_read 分页读）`
+    }
+
+    function buildDiagnosticText(meta, tails) {
+      const run = meta && typeof meta === 'object' ? meta : {}
+      const raw = {
+        stdout: typeof tails?.stdout === 'string' ? tails.stdout : '',
+        stderr: typeof tails?.stderr === 'string' ? tails.stderr : '',
+      }
+      const runIdText = clampTextBytes(run.runId ?? '—', 200)
+      const lines = [
+        '脚本运行诊断',
+        `scriptId: ${clampTextBytes(run.scriptId ?? '—', DIAGNOSTIC_VALUE_BYTES)}`,
+        `scriptName: ${clampTextBytes(run.scriptName ?? '—', DIAGNOSTIC_VALUE_BYTES)}`,
+        `runId: ${runIdText}`,
+        `status: ${clampTextBytes(run.status ?? 'unknown', 64)}`,
+      ]
+      if (run.reason) lines.push(`reason: ${clampTextBytes(run.reason, DIAGNOSTIC_VALUE_BYTES)}`)
+      lines.push(`exitCode: ${run.exitCode === null || run.exitCode === undefined ? '—' : run.exitCode}`)
+      if (typeof run.durationMs === 'number' && Number.isFinite(run.durationMs)) {
+        const human = formatDuration(run.durationMs)
+        lines.push(`durationMs: ${run.durationMs}${human ? ` (${human})` : ''}`)
+      } else {
+        lines.push('durationMs: —')
+      }
+      if (run.error) lines.push(`error: ${clampTextBytes(run.error, DIAGNOSTIC_VALUE_BYTES)}`)
+      const bytes = run.bytes && typeof run.bytes === 'object' ? run.bytes : null
+      if (bytes) {
+        const size = (value) => Math.max(0, Math.floor(Number(value) || 0))
+        lines.push(`bytes: stdout ${size(bytes.stdout)} B · stderr ${size(bytes.stderr)} B`)
+      }
+      const head = `${lines.join('\n')}\n`
+      const footer = `\n完整输出请用 script_read 按 runId 分页读：runId=${runIdText}（stream=stdout|stderr，按 offset 字节翻页）。`
+      const stderrHead = '\n[stderr 尾部]\n'
+      const stdoutHead = '\n[stdout 尾部]\n'
+      const fixedBytes = byteLength(head) + byteLength(footer) + byteLength(stderrHead) + byteLength(stdoutHead)
+      const available = Math.max(0, DIAGNOSTIC_BYTE_BUDGET - fixedBytes)
+      const rawBytes = { stdout: byteLength(raw.stdout), stderr: byteLength(raw.stderr) }
+      const budget = { stdout: Math.floor(available / 2), stderr: available - Math.floor(available / 2) }
+      // 一条流用不完的额度让给另一条，再给尾部截断提示留出空间。
+      if (budget.stdout > rawBytes.stdout) {
+        budget.stderr += budget.stdout - rawBytes.stdout
+        budget.stdout = rawBytes.stdout
+      }
+      if (budget.stderr > rawBytes.stderr) {
+        budget.stdout += budget.stderr - rawBytes.stderr
+        budget.stderr = rawBytes.stderr
+      }
+      let text = ''
+      for (let attempt = 0; attempt < 12; attempt += 1) {
+        const kept = {
+          stdout: tailTextBytes(raw.stdout, budget.stdout),
+          stderr: tailTextBytes(raw.stderr, budget.stderr),
+        }
+        const notice = {
+          stdout: diagnosticTailNotice(raw.stdout, kept.stdout, bytes?.stdout),
+          stderr: diagnosticTailNotice(raw.stderr, kept.stderr, bytes?.stderr),
+        }
+        text =
+          `${head}${stderrHead}${kept.stderr}${notice.stderr ? `\n${notice.stderr}` : ''}` +
+          `${stdoutHead}${kept.stdout}${notice.stdout ? `\n${notice.stdout}` : ''}${footer}`
+        const overflow = byteLength(text) - DIAGNOSTIC_BYTE_BUDGET
+        if (overflow <= 0) return text
+        if (budget.stdout <= 0 && budget.stderr <= 0) break
+        if (budget.stdout >= budget.stderr && budget.stdout > 0) budget.stdout = Math.max(0, budget.stdout - Math.max(overflow, 1))
+        else budget.stderr = Math.max(0, budget.stderr - Math.max(overflow, 1))
+      }
+      return text
+    }
+
     function delay(ms, signal) {
       return new Promise((resolve) => {
         const timer = setTimeout(resolve, ms)
@@ -629,6 +743,73 @@ window.__ModuleLoader__.load({
           }
           onEvent(event, payload)
         }
+      }
+    }
+
+    /**
+     * 静默读取某个 run 的两条流尾部：只调用 /stream 的字节偏移读取，不写入输出面板、不改运行数据。
+     * 收到 end 立刻中止连接；调用方通过 runId/序号自行丢弃过期结果。
+     */
+    function readRunTails(runId, offsets = {}) {
+      const controller = new AbortController()
+      const tails = { stdout: '', stderr: '' }
+      let endMeta = null
+      let settled = false
+      return new Promise((resolve, reject) => {
+        const finish = (error) => {
+          if (settled) return
+          settled = true
+          if (!controller.signal.aborted) controller.abort()
+          if (error) reject(error)
+          else resolve({ tails, meta: endMeta })
+        }
+        consumeSSE(streamUrl(runId, offsets), controller.signal, (event, payload) => {
+          if (settled) return
+          if (event === 'text') {
+            if ((payload?.stream === 'stdout' || payload?.stream === 'stderr') && typeof payload.text === 'string') {
+              tails[payload.stream] += payload.text
+            }
+          } else if (event === 'status' || event === 'end') {
+            if (payload && typeof payload === 'object') endMeta = payload
+            if (event === 'end') finish()
+          }
+        }).then(
+          () => finish(),
+          (error) => {
+            if (controller.signal.aborted) return
+            finish(error)
+          },
+        )
+      })
+    }
+
+    async function compileDiagnostic(runId) {
+      if (!runId) throw new Error('缺少 runId，无法生成诊断。')
+      const data = await api(`/run?id=${encodeURIComponent(runId)}`)
+      const meta = data?.run
+      if (!isDiagnosableRun(meta)) throw new Error('这次运行没有失败，无需生成诊断。')
+      const offsets = diagnosticOffsets(meta)
+      const result = await readRunTails(runId, offsets)
+      const text = buildDiagnosticText(meta, result.tails)
+      return { runId: meta.runId ?? runId, meta, offsets, tails: result.tails, text }
+    }
+
+    async function copyDiagnosticText(text, clipboard) {
+      if (typeof text !== 'string' || !text) return false
+      let board = clipboard
+      if (board === undefined) {
+        try {
+          board = typeof navigator !== 'undefined' ? navigator.clipboard : null
+        } catch {
+          board = null
+        }
+      }
+      if (!board || typeof board.writeText !== 'function') return false
+      try {
+        await board.writeText(text)
+        return true
+      } catch {
+        return false
       }
     }
 
@@ -1035,6 +1216,7 @@ window.__ModuleLoader__.load({
       const [enabled, setEnabled] = useState(true)
       const [narrow, setNarrow] = useState(false)
       const [drawerOpen, setDrawerOpen] = useState(false)
+      const [diagnostic, setDiagnostic] = useState(null)
       const abortRef = useRef(null)
       const outputRef = useRef(null)
       const stickRef = useRef(true)
@@ -1051,6 +1233,8 @@ window.__ModuleLoader__.load({
       const pendingRef = useRef([])
       const flushTimerRef = useRef(0)
       const historySeqRef = useRef(0)
+      const diagnosticSeqRef = useRef(0)
+      const diagnosticTextRef = useRef(null)
       const lineRefs = useRef(new Map())
 
       const selected = useMemo(() => scripts.find((script) => script.id === selectedId) ?? null, [scripts, selectedId])
@@ -1311,6 +1495,8 @@ window.__ModuleLoader__.load({
         setBusy(false)
         setRun(null)
         setOutput(EMPTY_OUTPUT)
+        diagnosticSeqRef.current += 1
+        setDiagnostic(null)
         let cancelled = false
         loadHistory(scriptId).then((rows) => {
           if (cancelled || !scriptId) return
@@ -1429,6 +1615,8 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError('')
         setOutput(EMPTY_OUTPUT)
+        diagnosticSeqRef.current += 1
+        setDiagnostic(null)
         try {
           const payload = collectValues(selected, values)
           submittedRef.current = { scriptId: selected.id, values: payload }
@@ -1469,6 +1657,8 @@ window.__ModuleLoader__.load({
           submittedRef.current = null
           stopStream()
           setOutput(EMPTY_OUTPUT)
+          diagnosticSeqRef.current += 1
+          setDiagnostic(null)
           try {
             const data = await api(`/run?id=${encodeURIComponent(historyRun.runId)}`)
             setRun(data.run)
@@ -1489,6 +1679,24 @@ window.__ModuleLoader__.load({
       const activeRunId = run?.runId ?? ''
       const active = pickActiveRun(run, history, activeRunId)
       const isActive = busy || active?.status === 'running' || active?.status === 'queued'
+
+      const showDiagnostic = async () => {
+        const runId = active?.runId
+        if (!runId || !isDiagnosableRun(active) || isActive) return
+        const seq = diagnosticSeqRef.current + 1
+        diagnosticSeqRef.current = seq
+        setDiagnostic({ runId, phase: 'loading', text: '', error: '', copied: false, manual: false })
+        try {
+          const result = await compileDiagnostic(runId)
+          if (diagnosticSeqRef.current !== seq) return
+          const copied = await copyDiagnosticText(result.text)
+          if (diagnosticSeqRef.current !== seq) return
+          setDiagnostic({ runId, phase: 'ready', text: result.text, error: '', copied, manual: !copied })
+        } catch (failure) {
+          if (diagnosticSeqRef.current !== seq) return
+          setDiagnostic({ runId, phase: 'error', text: '', error: errorText(failure), copied: false, manual: false })
+        }
+      }
       const issues = useMemo(() => validateValues(selected, values), [selected, values])
       const issueCount = Object.keys(issues).length
       const filtered = useMemo(() => {
@@ -1939,7 +2147,117 @@ window.__ModuleLoader__.load({
                       h('div', { style: S.grow }),
                       active?.runId ? h('span', { style: S.hint, title: active.runId }, statusLabel(active)) : null,
                       active?.durationMs ? h('span', { style: S.hint }, formatDuration(active.durationMs)) : null,
+                      active && isDiagnosableRun(active) && !isActive
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              style: {
+                                ...S.button,
+                                padding: '2px 8px',
+                                ...(diagnostic?.runId === active.runId && diagnostic.phase === 'loading' ? S.disabled : null),
+                              },
+                              disabled: diagnostic?.runId === active.runId && diagnostic.phase === 'loading',
+                              title: '生成一段 ≤4KB 的诊断摘要并复制；只静默读日志尾部，不写入会话日志',
+                              onClick: showDiagnostic,
+                            },
+                            '让 agent 看',
+                          )
+                        : null,
                     ),
+                    diagnostic && active && diagnostic.runId === active.runId
+                      ? h(
+                          'div',
+                          {
+                            style: {
+                              marginTop: 8,
+                              padding: '8px 10px',
+                              borderRadius: 6,
+                              border: '1px solid rgba(127,127,127,0.25)',
+                              background: 'rgba(127,127,127,0.06)',
+                              fontSize: 12,
+                              lineHeight: 1.5,
+                            },
+                          },
+                          h(
+                            'div',
+                            { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+                            diagnostic.phase === 'loading'
+                              ? h('span', { style: S.hint, role: 'status' }, '正在静默读取 stderr / stdout 尾部并生成诊断摘要…')
+                              : diagnostic.phase === 'error'
+                                ? h(
+                                    'span',
+                                    { role: 'status', style: { color: 'var(--dsw-alias-danger, #c62828)' } },
+                                    `生成诊断失败：${diagnostic.error}`,
+                                  )
+                                : h(
+                                    'span',
+                                    { style: S.hint, role: 'status' },
+                                    diagnostic.copied
+                                      ? `已复制诊断摘要（${byteLength(diagnostic.text)} 字节）。粘贴到对话里发给 agent 即可。`
+                                      : '剪贴板不可用，请手动全选复制下面的诊断文本。',
+                                  ),
+                            h('div', { style: S.grow }),
+                            diagnostic.phase === 'ready'
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    style: { ...S.button, padding: '2px 8px' },
+                                    onClick: async () => {
+                                      const text = diagnostic.text
+                                      const ok = await copyDiagnosticText(text)
+                                      setDiagnostic((current) =>
+                                        current && current.text === text ? { ...current, copied: ok, manual: !ok } : current,
+                                      )
+                                    },
+                                  },
+                                  diagnostic.copied ? '再复制一次' : '重试复制',
+                                )
+                              : null,
+                            diagnostic.phase === 'ready' && diagnostic.manual
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    style: { ...S.button, padding: '2px 8px' },
+                                    onClick: () => {
+                                      const node = diagnosticTextRef.current
+                                      if (!node) return
+                                      node.focus()
+                                      node.select()
+                                    },
+                                  },
+                                  '全选',
+                                )
+                              : null,
+                            diagnostic.phase !== 'loading'
+                              ? h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    style: { ...S.button, padding: '2px 8px' },
+                                    onClick: () => {
+                                      diagnosticSeqRef.current += 1
+                                      setDiagnostic(null)
+                                    },
+                                  },
+                                  '关闭',
+                                )
+                              : null,
+                          ),
+                          diagnostic.phase === 'ready' && diagnostic.manual
+                            ? h('textarea', {
+                                ref: diagnosticTextRef,
+                                readOnly: true,
+                                value: diagnostic.text,
+                                'aria-label': '诊断文本（可手动全选复制）',
+                                style: { ...S.textarea, minHeight: 120, maxHeight: 260, marginTop: 6, fontSize: 11, lineHeight: 1.4 },
+                                onFocus: (event) => event.target.select(),
+                              })
+                            : null,
+                        )
+                      : null,
                   ),
                   h(
                     'div',
@@ -2067,6 +2385,12 @@ window.__ModuleLoader__.load({
         mergeLastValues,
         reconcileValues,
         byteLength,
+        isDiagnosableRun,
+        diagnosticOffsets,
+        buildDiagnosticText,
+        readRunTails,
+        compileDiagnostic,
+        copyDiagnosticText,
       },
       apply(ctx) {
         ctx.slots.inject('sidebar.panellist', () =>

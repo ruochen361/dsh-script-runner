@@ -70,7 +70,7 @@
 1. 左列点脚本 → 右侧渲染表单（默认值来自 manifest；`required` 未填时运行键禁用并提示）。
 2. 点运行 → 前端只发 `{ scriptId, values }` → Host 校验、拼 argv、起进程、返回 `runId`。
 3. 页面立刻订阅 `GET /stream?runId=…&from=0`，按帧追加到输出面板；`stderr` 标红但同屏（不切 tab，顺序才是真相）。
-4. 结束帧到达：状态条显示退出码/耗时/输出字节；失败时出现「让 agent 看」。
+4. 结束帧到达：状态条显示退出码/耗时/输出字节；失败（`exited` 且 exitCode≠0 / `killed` / `failed`）时出现「让 agent 看」，生成 ≤4KB 诊断摘要并复制（契约见 §4.10）。
 5. 历史里可点任意一次 → 重放该 run 的完整输出；「重跑」用当时的 values 回填表单（不直接执行）。
 
 **状态文案**
@@ -387,6 +387,16 @@ queued ──start──> running ──exit──────> exited
 - 四个工具都只对 `visibility != 'archived'` 的条目工作；`agent-only` 只挡页面，不挡工具。
 - `settings.enabled=false` 时 `script_list` / `script_describe` / `script_read` 仍可用，`script_run` / `script_add` / `script_update` 在执行前返回 `503 disabled`。
 
+### 4.10 失败诊断（R1.1「让 agent 看」）
+
+- **入口**：run 进入 `exited`（`exitCode !== 0`）/ `killed` / `failed`，且当前不是活跃（`running`/`queued`）运行时，结果条出现「让 agent 看」。纯客户端实现，不加路由、不改 `RunMeta`、不写任何运行数据；不点按钮不触发任何诊断读取。
+- **读取**：点击后用 `GET /run?id=<runId>` 取 meta，`diagnosticOffsets` 以 `bytes.stdout/stderr` 各减 `DIAGNOSTIC_TAIL_BYTES = 4096` 为起点，再用**独立的 `AbortController`** 走 `GET /stream?runId=…&fromStdout=…&fromStderr=…` 只收 `text` 帧，收到 `end` 立即断开。内容只进局部 `tails`，不追加到当前输出面板。`/stream` 对已结束 run 有效；起点在行中时服务端先对齐行首，可能略少读不足一行（§4.5）。
+- **文本**：整段按 UTF-8 字节计 ≤ `DIAGNOSTIC_BYTE_BUDGET = 4096`。首部固定字段 `scriptId` / `scriptName` / `runId` / `status` / `reason` / `exitCode` / `durationMs` / `error` / `bytes`；随后 `[stderr 尾部]` 与 `[stdout 尾部]`，两条流按 4KB 预算分配（用不完的额度让给另一条），截断处附「已截断，共 N 字节，仅保留末尾 K 字节」提示；末行「完整输出请用 `script_read` 按 runId 分页读：runId=…」。字段值过长按字节截断，不切半字符。
+- **剪贴板与兜底**：生成后调 `navigator.clipboard.writeText` 复制。不可用或失败时，面板显示只读 `<textarea>`（获焦全选 +「全选」按钮），用户手动复制后自行粘贴给 agent；另有「重试复制」「再复制一次」「关闭」。客户端**不自动发送**、不写会话日志（`main` slot 拿不到当前会话，见 D8）。
+- **只读模式**：`enabled=false` 时仍可生成（只走 GET 路由）。
+- **竞态与清理**：生成中用 `diagnosticSeqRef` 序号丢弃过期结果；切换选中脚本、开始运行、重放都会递增序号并清空面板。面板只在 `diagnostic.runId === active.runId` 时显示。
+- **测试钩子**：`__test` 暴露 `isDiagnosableRun` / `diagnosticOffsets` / `buildDiagnosticText` / `readRunTails` / `compileDiagnostic` / `copyDiagnosticText`。
+
 ## 5. 已查证事实（DSH 0.2.3-alpha.2）
 
 1. `ctx.subprocess` 存在，是**抽象服务**（实现是插件，per-context 注册；第二个实现会抛）。
@@ -547,7 +557,7 @@ P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 
 | M3 | 参数表单（7 种类型）+ 校验 + 记住上次值 | 三个不同类型的真实脚本零手改 JSON 可跑 |
 | M4 | 运行页体验：窄屏抽屉、只读横幅、键盘操作 | 面板缩到手机宽度仍能选脚本/运行；`enabled=false` 时横幅与禁用态正确；`Ctrl/⌘+Enter`、`Ctrl/⌘+K`、`Esc`、`↑/↓` 可用 |
 | M5 | agent 工具补齐 `script_list` / `script_run` / `script_read` / `script_describe` | agent 能独立发现、运行、解释失败 |
-历史、重放与「重跑回填」已在 M1–M3 落地；原 M4 计划里的「让 agent 看」未纳入本轮，留待后续 agent 工具阶段。
+历史、重放与「重跑回填」已在 M1–M3 落地；原 M4 计划里的「让 agent 看」在 R1.1 补齐为纯客户端的失败诊断摘要（§4.10）：生成 ≤4KB 文本并复制，由用户手动粘贴给 agent，不自动写入会话。
 
 ## 11. 验收标准
 
@@ -574,6 +584,7 @@ P1–P5 已结或已由先例规避（§5 第 8、11、12、13、14 条），P6 
 - [ ] `script_read` 用 `nextOffset` 从任意字节位置续读，跨页拼起来与 `.log` 原文一致；中途 `eof:true` 时 `status` 仍是 `running`。
 - [ ] 只读模式（`enabled:false`）下 list/describe/read 可用，run 返回 `503 disabled`；归档脚本对四个工具都不可见。
 - [ ] 导入扫描一个含 `node_modules` 的工作区，候选项里不出现它们的脚本；推断出的参数与 `param()` 块一一对应，认不出的一个都不生成。
+- [ ] 失败 run（`exited` 且 exitCode≠0 / `killed` / `failed`）结果条出现「让 agent 看」；生成的文本 ≤4096 字节、含 runId 与两流尾部、不含全量日志；读取只走 `GET /run` 与带 from 偏移的 `/stream`，不追加输出面板、不改运行数据；剪贴板不可用时出现可全选复制的文本框；不点按钮不触发诊断读取；运行中或成功的 run 没有入口（§4.10）。
 
 ## 12. 测试
 

@@ -1,6 +1,6 @@
 {
   "name": "dsh-script-runner",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Register local scripts as buttons: parameters, live output, replayable run history — shared by you and the agent.",
   "type": "module",
   "main": "index.js",

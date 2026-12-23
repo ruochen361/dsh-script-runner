@@ -234,3 +234,180 @@ test('运行页: 注册 panellist 与 main 两个 slot', () => {
   assert.deepEqual(registered[1].options, { name: 'main', key: 'dsh-script-runner' })
   assert.equal(typeof registered[1].component, 'function')
 })
+
+const DIAG_META = {
+  runId: 'r-run-1',
+  scriptId: 'demo',
+  scriptName: '演示脚本',
+  status: 'exited',
+  reason: null,
+  exitCode: 1,
+  durationMs: 1234,
+  bytes: { stdout: 100000, stderr: 200000 },
+  truncated: false,
+  argv: ['node', 'fail.js'],
+  cwd: 'C:\\work',
+  values: { name: 'x' },
+}
+
+function sseText(frames) {
+  return frames.map(([event, payload]) => `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`).join('')
+}
+
+test('R1.1 诊断: 只有失败终态才出现入口', () => {
+  const { isDiagnosableRun } = mod.__test
+  assert.equal(isDiagnosableRun({ status: 'exited', exitCode: 1 }), true)
+  assert.equal(isDiagnosableRun({ status: 'exited', exitCode: 0 }), false)
+  assert.equal(isDiagnosableRun({ status: 'exited', exitCode: null }), true)
+  assert.equal(isDiagnosableRun({ status: 'killed', reason: 'timeout' }), true)
+  assert.equal(isDiagnosableRun({ status: 'failed' }), true)
+  assert.equal(isDiagnosableRun({ status: 'running' }), false)
+  assert.equal(isDiagnosableRun({ status: 'queued' }), false)
+  assert.equal(isDiagnosableRun(null), false)
+  assert.equal(isDiagnosableRun({}), false)
+})
+
+test('R1.1 诊断: 文本含 meta、双流尾部与 script_read 分页提示', () => {
+  const { buildDiagnosticText, byteLength } = mod.__test
+  const text = buildDiagnosticText(
+    { ...DIAG_META, status: 'killed', reason: 'timeout', exitCode: null, durationMs: 62000 },
+    { stdout: 'out-tail-标记', stderr: 'err-tail-标记' },
+  )
+  assert.ok(text.includes('scriptId: demo'))
+  assert.ok(text.includes('scriptName: 演示脚本'))
+  assert.ok(text.includes('runId: r-run-1'))
+  assert.match(text, /status: killed/)
+  assert.match(text, /reason: timeout/)
+  assert.match(text, /exitCode: /)
+  assert.match(text, /durationMs: 62000/)
+  assert.ok(text.includes('1m2s'))
+  assert.ok(text.includes('[stderr 尾部]'))
+  assert.ok(text.includes('err-tail-标记'))
+  assert.ok(text.includes('[stdout 尾部]'))
+  assert.ok(text.includes('out-tail-标记'))
+  assert.ok(text.includes('完整输出请用 script_read 按 runId 分页读'))
+  assert.ok(text.includes('runId=r-run-1'))
+  assert.ok(byteLength(text) <= 4096)
+
+  const failed = buildDiagnosticText(
+    { ...DIAG_META, status: 'failed', reason: 'spawn-error', error: 'spawn ENOENT', exitCode: null },
+    { stdout: '', stderr: 'error body' },
+  )
+  assert.match(failed, /status: failed/)
+  assert.match(failed, /exitCode: /)
+  assert.ok(failed.includes('error: spawn ENOENT'))
+  assert.ok(failed.includes('durationMs: 1234'))
+  assert.ok(failed.includes('error body'))
+})
+
+test('R1.1 诊断: 超长日志只取尾部，整段不超过 4096 字节', () => {
+  const { buildDiagnosticText, byteLength } = mod.__test
+  const stderr = 'ERR_START' + '错'.repeat(6000) + 'ERR_END'
+  const stdout = 'OUT_START' + 'x'.repeat(20000) + 'OUT_END'
+  const text = buildDiagnosticText(
+    {
+      ...DIAG_META,
+      scriptName: '名'.repeat(10000),
+      reason: 'r'.repeat(10000),
+      error: 'boom'.repeat(2000),
+    },
+    { stdout, stderr },
+  )
+  assert.ok(byteLength(text) <= 4096)
+  assert.ok(text.includes('runId: r-run-1'))
+  assert.ok(text.includes('ERR_END'))
+  assert.ok(text.includes('OUT_END'))
+  assert.ok(!text.includes('ERR_START'))
+  assert.ok(!text.includes('OUT_START'))
+  assert.ok(!text.includes('\uFFFD'))
+  assert.ok(text.includes('已截断'))
+  assert.ok(byteLength(text) < byteLength(stdout) + byteLength(stderr))
+})
+
+test('R1.1 诊断: 只 GET 元信息与两个尾部偏移，不改 meta', async () => {
+  const meta = { ...DIAG_META, bytes: { stdout: 10000, stderr: 20000 } }
+  const before = JSON.stringify(meta)
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input)
+    calls.push({ url, method: init.method ?? 'GET' })
+    if (url.startsWith('/dsh-script-runner/run?id=')) {
+      return new Response(JSON.stringify({ run: meta }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (url.startsWith('/dsh-script-runner/stream?')) {
+      const body = sseText([
+        ['status', meta],
+        ['text', { stream: 'stderr', offset: 15904, text: '错误尾' }],
+        ['text', { stream: 'stdout', offset: 5904, text: '输出尾' }],
+        ['end', meta],
+      ])
+      return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }
+    throw new Error(`意外的请求：${url}`)
+  }
+  try {
+    const result = await mod.__test.compileDiagnostic('r-run-1')
+    assert.equal(JSON.stringify(meta), before)
+    assert.equal(calls.length, 2)
+    assert.ok(calls.every((call) => call.method === 'GET'))
+    assert.equal(calls[0].url, '/dsh-script-runner/run?id=r-run-1')
+    assert.ok(calls[1].url.includes('runId=r-run-1'))
+    assert.ok(calls[1].url.includes('fromStdout=5904'))
+    assert.ok(calls[1].url.includes('fromStderr=15904'))
+    assert.equal(result.tails.stdout, '输出尾')
+    assert.equal(result.tails.stderr, '错误尾')
+    assert.ok(result.text.includes('r-run-1'))
+    assert.ok(result.text.includes('错误尾'))
+    assert.ok(result.text.includes('输出尾'))
+    assert.ok(mod.__test.byteLength(result.text) <= 4096)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('R1.1 诊断: 非失败 run 拒绝生成且不读日志流', async () => {
+  const originalFetch = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (input, init = {}) => {
+    calls.push({ url: String(input), method: init.method ?? 'GET' })
+    return new Response(JSON.stringify({ run: { ...DIAG_META, status: 'exited', exitCode: 0 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  try {
+    await assert.rejects(() => mod.__test.compileDiagnostic('r-run-1'), /没有失败/)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].method, 'GET')
+    assert.ok(calls[0].url.includes('/run?id='))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('R1.1 诊断: 剪贴板写入失败返回 false 供界面兜底', async () => {
+  const { copyDiagnosticText } = mod.__test
+  let written = ''
+  assert.equal(
+    await copyDiagnosticText('诊断文本', {
+      writeText: async (text) => {
+        written = text
+      },
+    }),
+    true,
+  )
+  assert.equal(written, '诊断文本')
+  assert.equal(
+    await copyDiagnosticText('诊断文本', {
+      writeText: async () => {
+        throw new Error('denied')
+      },
+    }),
+    false,
+  )
+  assert.equal(await copyDiagnosticText('诊断文本', {}), false)
+})
