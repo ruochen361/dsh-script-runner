@@ -411,3 +411,203 @@ test('R1.1 诊断: 剪贴板写入失败返回 false 供界面兜底', async () 
   )
   assert.equal(await copyDiagnosticText('诊断文本', {}), false)
 })
+
+test('R1.2 对比: splitLogLines 归一 CRLF、去掉末尾换行、空文本为空', () => {
+  const { splitLogLines } = mod.__test
+  assert.equal(typeof splitLogLines, 'function')
+  assert.deepEqual(splitLogLines(''), [])
+  assert.deepEqual(splitLogLines(null), [])
+  assert.deepEqual(splitLogLines('a\r\nb\r\n'), ['a', 'b'])
+  assert.deepEqual(splitLogLines('a\nb\n'), ['a', 'b'])
+  assert.deepEqual(splitLogLines('a\n\n'), ['a', ''])
+  assert.deepEqual(splitLogLines('\n'), [''])
+  assert.deepEqual(splitLogLines('a\nb'), ['a', 'b'])
+})
+
+test('R1.2 对比: diffLines 相同输出为零差异且逐行编号', () => {
+  const { diffLines } = mod.__test
+  const result = diffLines('one\ntwo\n', 'one\ntwo\n')
+  assert.equal(result.equal, true)
+  assert.equal(result.rows.length, 2)
+  assert.deepEqual(result.rows.map((row) => row.kind), ['same', 'same'])
+  assert.deepEqual(result.rows[0], { kind: 'same', a: { line: 1, text: 'one' }, b: { line: 1, text: 'one' } })
+  assert.deepEqual(result.stats, { added: 0, removed: 0, same: 2 })
+  assert.deepEqual(result.truncated, { a: false, b: false })
+  assert.deepEqual(result.omitted, { a: 0, b: 0 })
+  assert.deepEqual(result.totalLines, { a: 2, b: 2 })
+
+  const empty = diffLines('', '')
+  assert.equal(empty.equal, true)
+  assert.deepEqual(empty.rows, [])
+  assert.deepEqual(empty.stats, { added: 0, removed: 0, same: 0 })
+  assert.equal(empty.maxLines, 1000)
+})
+
+test('R1.2 对比: diffLines 只高亮新增、删除与替换行', () => {
+  const { diffLines } = mod.__test
+  const result = diffLines('keep\nold\nsame\nbye\n', 'keep\nnew\nsame\nhello\nbye\n')
+  assert.equal(result.equal, false)
+  assert.deepEqual(
+    result.rows.map((row) => row.kind),
+    ['same', 'changed', 'same', 'changed', 'same'],
+  )
+  assert.deepEqual(result.rows[1], {
+    kind: 'changed',
+    a: { line: 2, text: 'old' },
+    b: { line: 2, text: 'new' },
+  })
+  assert.deepEqual(result.rows[3], { kind: 'changed', a: null, b: { line: 4, text: 'hello' } })
+  assert.deepEqual(result.rows[4], {
+    kind: 'same',
+    a: { line: 4, text: 'bye' },
+    b: { line: 5, text: 'bye' },
+  })
+  assert.deepEqual(result.stats, { added: 2, removed: 1, same: 3 })
+  assert.deepEqual(result.omitted, { a: 0, b: 0 })
+
+  const onlyRemoved = diffLines('a\nb\nc', 'a\nc')
+  assert.deepEqual(onlyRemoved.rows.map((row) => row.kind), ['same', 'changed', 'same'])
+  assert.deepEqual(onlyRemoved.rows[1], { kind: 'changed', a: { line: 2, text: 'b' }, b: null })
+  assert.deepEqual(onlyRemoved.stats, { added: 0, removed: 1, same: 2 })
+})
+
+test('R1.2 对比: diffLines 只比较末尾 maxLines 行并报告省略数量', () => {
+  const { diffLines } = mod.__test
+  const left = ['l1', 'l2', 'l3', 'l4', 'l5'].join('\n')
+  const right = ['r1', 'l2', 'l3', 'l4', 'l5'].join('\n')
+  const full = diffLines(left, right)
+  assert.equal(full.equal, false)
+  assert.equal(full.rows[0].kind, 'changed')
+  assert.deepEqual(full.rows[0].a, { line: 1, text: 'l1' })
+  assert.deepEqual(full.rows[0].b, { line: 1, text: 'r1' })
+
+  const tail = diffLines(left, right, { maxLines: 3 })
+  assert.equal(tail.equal, true)
+  assert.deepEqual(tail.rows.map((row) => row.a.line), [3, 4, 5])
+  assert.deepEqual(tail.rows.map((row) => row.b.line), [3, 4, 5])
+  assert.deepEqual(tail.omitted, { a: 2, b: 2 })
+  assert.deepEqual(tail.truncated, { a: true, b: true })
+  assert.deepEqual(tail.totalLines, { a: 5, b: 5 })
+  assert.equal(tail.maxLines, 3)
+  assert.deepEqual(tail.stats, { added: 0, removed: 0, same: 3 })
+})
+
+test('R1.2 对比: diffLines 默认只取末尾 1000 行且上限不放大', () => {
+  const { diffLines } = mod.__test
+  const head = Array.from({ length: 1500 }, (_, index) => `line-${index}`)
+  const other = head.slice()
+  other[0] = 'changed-at-head'
+  const result = diffLines(head.join('\n'), other.join('\n'))
+  assert.equal(result.rows.length, 1000)
+  assert.equal(result.rows[0].a.line, 501)
+  assert.equal(result.rows[0].a.text, 'line-500')
+  assert.equal(result.equal, true)
+  assert.equal(result.omitted.a, 500)
+  assert.equal(result.truncated.a, true)
+  assert.equal(result.maxLines, 1000)
+
+  const capped = diffLines('a\nb\nc', 'a\nb\nc', { maxLines: 99999 })
+  assert.equal(capped.maxLines, 1000)
+  const invalid = diffLines('a\nb', 'a\nb', { maxLines: 'oops' })
+  assert.equal(invalid.maxLines, 1000)
+  assert.equal(invalid.rows.length, 2)
+})
+
+test('R1.2 对比: diffLines 对每边 1000 行完全不同的最坏情况仍可完成', () => {
+  const { diffLines } = mod.__test
+  const a = Array.from({ length: 1000 }, (_, index) => `a-${index}`).join('\n')
+  const b = Array.from({ length: 1000 }, (_, index) => `b-${index}`).join('\n')
+  const started = Date.now()
+  const result = diffLines(a, b)
+  assert.ok(Date.now() - started < 3000, `最坏情况 diff 超时：${Date.now() - started}ms`)
+  assert.equal(result.rows.length, 1000)
+  assert.ok(result.rows.every((row) => row.kind === 'changed' && row.a && row.b))
+  assert.equal(result.stats.added, 1000)
+  assert.equal(result.stats.removed, 1000)
+  assert.equal(result.equal, false)
+})
+
+test('R1.2 对比: diffArgv 标出 token 的新增、删除与替换', () => {
+  const { diffArgv } = mod.__test
+  const result = diffArgv(
+    ['node', 'old.js', '--flag', '1'],
+    ['node', 'new.js', '--flag', '2', '--extra'],
+  )
+  assert.equal(result.equal, false)
+  assert.deepEqual(result.rows.map((row) => row.kind), ['same', 'changed', 'same', 'changed', 'changed'])
+  assert.deepEqual(result.rows[0], {
+    kind: 'same',
+    a: { index: 0, text: 'node' },
+    b: { index: 0, text: 'node' },
+  })
+  assert.deepEqual(result.rows[1], {
+    kind: 'changed',
+    a: { index: 1, text: 'old.js' },
+    b: { index: 1, text: 'new.js' },
+  })
+  assert.deepEqual(result.rows[4], { kind: 'changed', a: null, b: { index: 4, text: '--extra' } })
+  assert.deepEqual(result.stats, { added: 3, removed: 2, same: 2 })
+
+  const equal = diffArgv(['node', 'a.js'], ['node', 'a.js'])
+  assert.equal(equal.equal, true)
+  assert.equal(equal.stats.added, 0)
+  assert.equal(equal.stats.removed, 0)
+  const empty = diffArgv([], [])
+  assert.equal(empty.equal, true)
+  assert.deepEqual(empty.rows, [])
+})
+
+test('R1.2 对比: compareRunFields 并排给出状态、退出码、原因、耗时与字节数', () => {
+  const { compareRunFields } = mod.__test
+  const base = {
+    status: 'exited',
+    exitCode: 0,
+    reason: null,
+    durationMs: 1234,
+    bytes: { stdout: 10, stderr: 2 },
+  }
+  const same = compareRunFields(base, { ...base })
+  assert.deepEqual(
+    same.map((field) => field.key),
+    ['status', 'exitCode', 'reason', 'duration', 'bytes'],
+  )
+  assert.ok(same.every((field) => field.changed === false))
+  assert.deepEqual(
+    same.map((field) => field.label),
+    ['状态', '退出码', '原因', '耗时', '字节数'],
+  )
+
+  const other = {
+    status: 'killed',
+    exitCode: null,
+    reason: 'manual',
+    durationMs: 60000,
+    bytes: { stdout: 99, stderr: 2 },
+  }
+  const byKey = Object.fromEntries(compareRunFields(base, other).map((field) => [field.key, field]))
+  assert.equal(byKey.status.changed, true)
+  assert.equal(byKey.status.a, 'exited')
+  assert.equal(byKey.status.b, 'killed')
+  assert.equal(byKey.exitCode.a, '0')
+  assert.equal(byKey.exitCode.b, '—')
+  assert.equal(byKey.exitCode.changed, true)
+  assert.equal(byKey.reason.a, '—')
+  assert.equal(byKey.reason.b, 'manual')
+  assert.equal(byKey.reason.changed, true)
+  assert.equal(byKey.duration.a, '1s')
+  assert.equal(byKey.duration.b, '1m0s')
+  assert.equal(byKey.duration.changed, true)
+  assert.equal(byKey.bytes.a, 'stdout 10 B · stderr 2 B')
+  assert.equal(byKey.bytes.b, 'stdout 99 B · stderr 2 B')
+  assert.equal(byKey.bytes.changed, true)
+
+  const missing = require_fields(compareRunFields({}, {}))
+  assert.equal(missing.exitCode.a, '—')
+  assert.equal(missing.duration.a, '—')
+  assert.equal(missing.bytes.a, 'stdout 0 B · stderr 0 B')
+  assert.equal(missing.status.a, '—')
+
+  function require_fields(fields) {
+    return Object.fromEntries(fields.map((field) => [field.key, field]))
+  }
+})

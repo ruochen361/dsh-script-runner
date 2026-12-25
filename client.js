@@ -24,6 +24,8 @@ window.__ModuleLoader__.load({
     const DIAGNOSTIC_BYTE_BUDGET = 4096
     const DIAGNOSTIC_TAIL_BYTES = 4096
     const DIAGNOSTIC_VALUE_BYTES = 256
+    const COMPARE_STREAM_BYTES = 1024 * 1024
+    const COMPARE_TAIL_LINES = 1000
 
     const mono = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
     const isMacPlatform = (() => {
@@ -271,6 +273,120 @@ window.__ModuleLoader__.load({
         border: '1px solid rgba(127,127,127,0.35)',
         borderRadius: 4,
       },
+      compareOverlay: {
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(0,0,0,0.4)',
+        display: 'flex',
+        justifyContent: 'flex-end',
+        zIndex: 1200,
+      },
+      compareDrawer: {
+        width: 'min(1180px, 96vw)',
+        maxWidth: '100vw',
+        height: '100%',
+        maxHeight: '100%',
+        boxSizing: 'border-box',
+        display: 'flex',
+        flexDirection: 'column',
+        background: 'var(--dsw-alias-bg-layer-2, #fff)',
+        color: 'var(--dsw-alias-label, inherit)',
+        borderLeft: '1px solid rgba(127,127,127,0.25)',
+        boxShadow: '-8px 0 32px rgba(0,0,0,0.25)',
+        overflow: 'hidden',
+      },
+      compareHead: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '12px 14px', borderBottom: '1px solid rgba(127,127,127,0.18)' },
+      compareRunId: {
+        fontFamily: mono,
+        fontSize: 11,
+        opacity: 0.7,
+        maxWidth: '100%',
+        overflowWrap: 'anywhere',
+      },
+      compareBody: { flex: '1 1 auto', minHeight: 0, overflow: 'auto', padding: '12px 14px', display: 'flex', flexDirection: 'column', gap: 12 },
+      compareSection: { flex: '0 0 auto', border: '1px solid rgba(127,127,127,0.18)', borderRadius: 8, overflow: 'hidden' },
+      compareSectionHead: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 8,
+        flexWrap: 'wrap',
+        padding: '6px 10px',
+        fontSize: 12,
+        background: 'rgba(127,127,127,0.06)',
+        borderBottom: '1px solid rgba(127,127,127,0.12)',
+      },
+      compareNotice: {
+        fontSize: 11,
+        lineHeight: 1.5,
+        padding: '5px 10px',
+        background: 'rgba(186,132,0,0.1)',
+        borderBottom: '1px solid rgba(127,127,127,0.1)',
+      },
+      compareScroll: { overflowX: 'auto' },
+      compareTable: { minWidth: 560, fontFamily: mono, fontSize: 11.5, lineHeight: 1.5 },
+      compareTableHead: {
+        display: 'grid',
+        gridTemplateColumns: '46px minmax(0,1fr) 46px minmax(0,1fr)',
+        fontSize: 10.5,
+        opacity: 0.65,
+        padding: '4px 0',
+        borderBottom: '1px solid rgba(127,127,127,0.15)',
+      },
+      compareHeadCell: { padding: '0 6px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' },
+      compareRow: {
+        display: 'grid',
+        gridTemplateColumns: '46px minmax(0,1fr) 46px minmax(0,1fr)',
+        alignItems: 'stretch',
+        minHeight: 18,
+      },
+      compareLineNo: {
+        textAlign: 'right',
+        padding: '0 6px 0 0',
+        opacity: 0.45,
+        userSelect: 'none',
+        fontSize: 10.5,
+        whiteSpace: 'nowrap',
+      },
+      compareCell: {
+        display: 'flex',
+        alignItems: 'baseline',
+        gap: 4,
+        padding: '0 6px',
+        minWidth: 0,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+      },
+      compareCellText: { flex: '1 1 auto', minWidth: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-word' },
+      compareMark: { flex: '0 0 auto', width: 10, textAlign: 'center', opacity: 0.8, userSelect: 'none' },
+      compareDel: { background: 'rgba(215,58,73,0.15)', boxShadow: 'inset 3px 0 0 rgba(215,58,73,0.7)' },
+      compareAdd: { background: 'rgba(46,160,67,0.16)', boxShadow: 'inset 3px 0 0 rgba(46,160,67,0.7)' },
+      compareMeta: { padding: '4px 8px 8px', display: 'flex', flexDirection: 'column', gap: 2 },
+      compareMetaRow: {
+        display: 'grid',
+        gridTemplateColumns: '76px minmax(0,1fr) minmax(0,1fr)',
+        gap: 6,
+        alignItems: 'start',
+        fontSize: 12,
+        padding: '2px 0',
+      },
+      compareMetaLabel: { fontSize: 11, opacity: 0.6, paddingTop: 2 },
+      compareMetaValue: { padding: '2px 6px', borderRadius: 4, wordBreak: 'break-word', minWidth: 0 },
+      compareColHead: { fontSize: 10.5, opacity: 0.65, padding: '2px 6px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+      compareArgvRow: { display: 'grid', gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', minHeight: 18 },
+      compareArgvCell: {
+        display: 'flex',
+        alignItems: 'baseline',
+        gap: 4,
+        padding: '0 6px',
+        minWidth: 0,
+        whiteSpace: 'pre-wrap',
+        wordBreak: 'break-word',
+      },
+      comparePickedItem: {
+        background: 'rgba(80,140,255,0.12)',
+        boxShadow: 'inset 3px 0 0 var(--dsw-alias-accent, #4b7bec)',
+      },
+      compareBlockedItem: { opacity: 0.45, cursor: 'not-allowed' },
     }
 
     function Icon(props) {
@@ -813,6 +929,193 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // ------------------------------------------------------------ R1.2 对比
+
+    /** 日志文本按行切开：CRLF 归一为 LF，去掉末尾换行；空文本是零行。 */
+    function splitLogLines(text) {
+      if (typeof text !== 'string' || text === '') return []
+      const lines = text.replace(/\r\n/g, '\n').split('\n')
+      if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
+      return lines
+    }
+
+    function clampTailLines(value) {
+      const number = Number(value)
+      if (!Number.isFinite(number) || number < 1) return COMPARE_TAIL_LINES
+      return Math.min(Math.floor(number), COMPARE_TAIL_LINES)
+    }
+
+    /**
+     * 行级编辑脚本：先剪掉公共前后缀，中段做 LCS DP，再回溯成 same / del / add 序列。
+     * 调用方保证两侧长度有界（默认每边最多 1000 行），DP 表最大约 4 MB。
+     */
+    function diffTokens(left, right) {
+      const ops = []
+      let start = 0
+      while (start < left.length && start < right.length && left[start] === right[start]) {
+        ops.push({ type: 'same', text: left[start] })
+        start += 1
+      }
+      let endLeft = left.length
+      let endRight = right.length
+      const tail = []
+      while (endLeft > start && endRight > start && left[endLeft - 1] === right[endRight - 1]) {
+        endLeft -= 1
+        endRight -= 1
+        tail.push({ type: 'same', text: left[endLeft] })
+      }
+      tail.reverse()
+      const a = left.slice(start, endLeft)
+      const b = right.slice(start, endRight)
+      if (a.length === 0) {
+        for (const text of b) ops.push({ type: 'add', text })
+      } else if (b.length === 0) {
+        for (const text of a) ops.push({ type: 'del', text })
+      } else {
+        const cols = b.length + 1
+        const table = new Int32Array((a.length + 1) * cols)
+        for (let i = a.length - 1; i >= 0; i -= 1) {
+          for (let j = b.length - 1; j >= 0; j -= 1) {
+            table[i * cols + j] =
+              a[i] === b[j]
+                ? table[(i + 1) * cols + j + 1] + 1
+                : Math.max(table[(i + 1) * cols + j], table[i * cols + j + 1])
+          }
+        }
+        let i = 0
+        let j = 0
+        while (i < a.length && j < b.length) {
+          if (a[i] === b[j]) {
+            ops.push({ type: 'same', text: a[i] })
+            i += 1
+            j += 1
+          } else if (table[(i + 1) * cols + j] >= table[i * cols + j + 1]) {
+            ops.push({ type: 'del', text: a[i] })
+            i += 1
+          } else {
+            ops.push({ type: 'add', text: b[j] })
+            j += 1
+          }
+        }
+        while (i < a.length) {
+          ops.push({ type: 'del', text: a[i] })
+          i += 1
+        }
+        while (j < b.length) {
+          ops.push({ type: 'add', text: b[j] })
+          j += 1
+        }
+      }
+      return ops.concat(tail)
+    }
+
+    /**
+     * 把编辑脚本排成左右两栏：一段连续的删除/新增按顺序配成 changed 行，缺的一侧为 null。
+     * field 决定侧边记录的是行号（line，1 基）还是 token 下标（index，0 基）。
+     */
+    function alignDiffRows(ops, startA, startB, field) {
+      const rows = []
+      let posA = startA
+      let posB = startB
+      let added = 0
+      let removed = 0
+      let same = 0
+      let index = 0
+      const side = (pos, text) => ({ [field]: pos, text })
+      while (index < ops.length) {
+        const op = ops[index]
+        if (op.type === 'same') {
+          rows.push({ kind: 'same', a: side(posA, op.text), b: side(posB, op.text) })
+          posA += 1
+          posB += 1
+          same += 1
+          index += 1
+          continue
+        }
+        const dels = []
+        const adds = []
+        while (index < ops.length && ops[index].type !== 'same') {
+          if (ops[index].type === 'del') dels.push(ops[index].text)
+          else adds.push(ops[index].text)
+          index += 1
+        }
+        removed += dels.length
+        added += adds.length
+        const count = Math.max(dels.length, adds.length)
+        for (let k = 0; k < count; k += 1) {
+          const hasA = k < dels.length
+          const hasB = k < adds.length
+          rows.push({
+            kind: 'changed',
+            a: hasA ? side(posA, dels[k]) : null,
+            b: hasB ? side(posB, adds[k]) : null,
+          })
+          if (hasA) posA += 1
+          if (hasB) posB += 1
+        }
+      }
+      return { rows, stats: { added, removed, same } }
+    }
+
+    /**
+     * 日志的行级对比：只取每边末尾 maxLines 行（默认且最多 1000 行），
+     * 返回并排行、增删计数与省略信息；输出完全一致时 equal=true。
+     */
+    function diffLines(aText, bText, options = {}) {
+      const maxLines = clampTailLines(options?.maxLines ?? COMPARE_TAIL_LINES)
+      const allA = splitLogLines(aText)
+      const allB = splitLogLines(bText)
+      const tailA = allA.slice(-maxLines)
+      const tailB = allB.slice(-maxLines)
+      const omittedA = allA.length - tailA.length
+      const omittedB = allB.length - tailB.length
+      const aligned = alignDiffRows(diffTokens(tailA, tailB), omittedA + 1, omittedB + 1, 'line')
+      return {
+        rows: aligned.rows,
+        stats: aligned.stats,
+        equal: aligned.stats.added === 0 && aligned.stats.removed === 0,
+        truncated: { a: omittedA > 0, b: omittedB > 0 },
+        omitted: { a: omittedA, b: omittedB },
+        totalLines: { a: allA.length, b: allB.length },
+        maxLines,
+      }
+    }
+
+    /** argv 逐 token 对比，index 是 token 在各自 argv 里的下标（0 基）。 */
+    function diffArgv(a, b) {
+      const left = Array.isArray(a) ? a.map((item) => String(item)) : []
+      const right = Array.isArray(b) ? b.map((item) => String(item)) : []
+      const aligned = alignDiffRows(diffTokens(left, right), 0, 0, 'index')
+      return {
+        rows: aligned.rows,
+        stats: aligned.stats,
+        equal: aligned.stats.added === 0 && aligned.stats.removed === 0,
+      }
+    }
+
+    /** 两条 run 的元信息字段并排展示：状态、退出码、原因、耗时、字节数；不同则 changed=true。 */
+    function compareRunFields(a, b) {
+      const left = a && typeof a === 'object' ? a : {}
+      const right = b && typeof b === 'object' ? b : {}
+      const dash = '—'
+      const text = (value) => (value === null || value === undefined || value === '' ? dash : String(value))
+      const size = (value) => Math.max(0, Math.floor(Number(value) || 0))
+      const bytesText = (run) => {
+        const bytes = run.bytes && typeof run.bytes === 'object' ? run.bytes : {}
+        return `stdout ${size(bytes.stdout)} B · stderr ${size(bytes.stderr)} B`
+      }
+      const durationText = (run) =>
+        typeof run.durationMs === 'number' && Number.isFinite(run.durationMs) ? formatDuration(run.durationMs) || dash : dash
+      const fields = [
+        { key: 'status', label: '状态', a: text(left.status), b: text(right.status) },
+        { key: 'exitCode', label: '退出码', a: text(left.exitCode), b: text(right.exitCode) },
+        { key: 'reason', label: '原因', a: text(left.reason), b: text(right.reason) },
+        { key: 'duration', label: '耗时', a: durationText(left), b: durationText(right) },
+        { key: 'bytes', label: '字节数', a: bytesText(left), b: bytesText(right) },
+      ]
+      return fields.map((field) => ({ ...field, changed: field.a !== field.b }))
+    }
+
     function readImportDir() {
       try {
         return window.localStorage.getItem(IMPORT_DIR_KEY) ?? ''
@@ -1100,6 +1403,312 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * R1.2 运行对比抽屉：只读展示两条 run 的元信息、argv 与 stdout/stderr 行级差异。
+     * state: { a, b, phase: 'loading' | 'ready' | 'error', data, error }
+     */
+    function CompareDrawer(props) {
+      const { state, narrow, onClose, onRetry } = props
+      const drawerRef = useRef(null)
+      const closeRef = useRef(null)
+      const data = state.phase === 'ready' ? state.data : null
+
+      useEffect(() => {
+        const timer = setTimeout(() => closeRef.current?.focus?.(), 0)
+        return () => clearTimeout(timer)
+      }, [])
+
+      useEffect(() => {
+        if (typeof window === 'undefined') return undefined
+        const onKeyDown = (event) => {
+          if (isComposingEvent(event)) return
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            onClose()
+            return
+          }
+          if (event.key !== 'Tab') return
+          const node = drawerRef.current
+          if (!node) return
+          const focusables = Array.from(
+            node.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'),
+          ).filter((item) => item.getClientRects().length > 0)
+          if (focusables.length === 0) return
+          const index = focusables.indexOf(document.activeElement)
+          if (event.shiftKey) {
+            if (index <= 0) {
+              event.preventDefault()
+              focusables[focusables.length - 1].focus()
+            }
+          } else if (index < 0 || index === focusables.length - 1) {
+            event.preventDefault()
+            focusables[0].focus()
+          }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [onClose])
+
+      const stdoutDiff = useMemo(
+        () => (data ? diffLines(data.a?.logs?.stdout?.text ?? '', data.b?.logs?.stdout?.text ?? '') : null),
+        [data],
+      )
+      const stderrDiff = useMemo(
+        () => (data ? diffLines(data.a?.logs?.stderr?.text ?? '', data.b?.logs?.stderr?.text ?? '') : null),
+        [data],
+      )
+      const argvDiff = useMemo(
+        () => (data ? diffArgv(data.a?.run?.argv, data.b?.run?.argv) : null),
+        [data],
+      )
+      const fields = useMemo(
+        () => (data ? compareRunFields(data.a?.run ?? {}, data.b?.run ?? {}) : []),
+        [data],
+      )
+
+      const renderCounts = (diff, unit = '行') =>
+        diff.equal
+          ? h('span', { style: { ...S.pill, ...S.pillAccent } }, '零差异')
+          : [
+              h('span', { key: 'added', style: { color: 'var(--dsw-alias-success, #2e9a44)' } }, `+${diff.stats.added} 新增`),
+              h('span', { key: 'removed', style: { color: 'var(--dsw-alias-danger, #c62828)' } }, `−${diff.stats.removed} 删除`),
+              h('span', { key: 'same', style: S.hint }, `${diff.stats.same} ${unit}未变`),
+            ]
+
+      const renderMetaSection = () => {
+        const changedCount = fields.filter((field) => field.changed).length
+        return h(
+          'div',
+          { key: 'meta', style: S.compareSection },
+          h(
+            'div',
+            { style: S.compareSectionHead },
+            h('strong', null, '元信息'),
+            changedCount === 0
+              ? h('span', { style: { ...S.pill, ...S.pillAccent } }, '完全一致')
+              : h('span', { style: { color: 'var(--dsw-alias-danger, #c62828)' } }, `${changedCount} 项不同`),
+          ),
+          h(
+            'div',
+            { style: S.compareMeta },
+            h(
+              'div',
+              { style: S.compareMetaRow },
+              h('span', { style: S.compareMetaLabel }, ''),
+              h('span', { style: S.compareColHead }, `A · ${formatTime(data.a?.run?.queuedAt)}`),
+              h('span', { style: S.compareColHead }, `B · ${formatTime(data.b?.run?.queuedAt)}`),
+            ),
+            fields.map((field) =>
+              h(
+                'div',
+                { key: field.key, style: S.compareMetaRow },
+                h('span', { style: S.compareMetaLabel }, field.label),
+                h(
+                  'span',
+                  {
+                    style: { ...S.compareMetaValue, ...(field.changed ? S.compareDel : null) },
+                    title: field.changed ? '与另一侧不同' : undefined,
+                  },
+                  field.a,
+                ),
+                h(
+                  'span',
+                  {
+                    style: { ...S.compareMetaValue, ...(field.changed ? S.compareAdd : null) },
+                    title: field.changed ? '与另一侧不同' : undefined,
+                  },
+                  field.b,
+                ),
+              ),
+            ),
+          ),
+        )
+      }
+
+      const renderArgvSection = () => {
+        const rows = argvDiff?.rows ?? []
+        return h(
+          'div',
+          { key: 'argv', style: S.compareSection },
+          h(
+            'div',
+            { style: S.compareSectionHead },
+            h('strong', null, 'argv'),
+            renderCounts(argvDiff, '项'),
+          ),
+          rows.length === 0
+            ? h('div', { style: { ...S.empty, padding: '8px 10px' } }, '两边都没有参数。')
+            : h(
+                'div',
+                { style: S.compareScroll },
+                h(
+                  'div',
+                  { style: { ...S.compareTable, minWidth: 420 } },
+                  rows.map((row, index) => {
+                    const changed = row.kind === 'changed'
+                    return h(
+                      'div',
+                      { key: `argv-${index}`, style: S.compareArgvRow },
+                      h(
+                        'span',
+                        { style: { ...S.compareArgvCell, ...(changed && row.a ? S.compareDel : null) } },
+                        h('span', { style: S.compareMark, 'aria-hidden': 'true' }, changed && row.a ? '−' : ''),
+                        h('span', { style: S.compareCellText }, row.a ? row.a.text : ''),
+                      ),
+                      h(
+                        'span',
+                        { style: { ...S.compareArgvCell, ...(changed && row.b ? S.compareAdd : null) } },
+                        h('span', { style: S.compareMark, 'aria-hidden': 'true' }, changed && row.b ? '+' : ''),
+                        h('span', { style: S.compareCellText }, row.b ? row.b.text : ''),
+                      ),
+                    )
+                  }),
+                ),
+              ),
+        )
+      }
+
+      const renderDiffSection = (name, diff) => {
+        const leftLog = data.a?.logs?.[name] ?? {}
+        const rightLog = data.b?.logs?.[name] ?? {}
+        const notices = []
+        if (leftLog.truncated) {
+          notices.push(`A 的 ${name} 共 ${leftLog.totalBytes} B，超过服务端单流 ${COMPARE_STREAM_BYTES} B 上限，只取末尾对比。`)
+        }
+        if (rightLog.truncated) {
+          notices.push(`B 的 ${name} 共 ${rightLog.totalBytes} B，超过服务端单流 ${COMPARE_STREAM_BYTES} B 上限，只取末尾对比。`)
+        }
+        if (diff.truncated.a || diff.truncated.b) {
+          notices.push(
+            `页面只比对末尾最长 ${diff.maxLines} 行：A 省略前 ${diff.omitted.a} 行（共 ${diff.totalLines.a} 行），B 省略前 ${diff.omitted.b} 行（共 ${diff.totalLines.b} 行）。`,
+          )
+        }
+        return h(
+          'div',
+          { key: name, style: S.compareSection },
+          h('div', { style: S.compareSectionHead }, h('strong', null, name), renderCounts(diff)),
+          notices.map((text, index) => h('div', { key: `notice-${index}`, style: S.compareNotice }, text)),
+          h(
+            'div',
+            { style: S.compareScroll },
+            h(
+              'div',
+              { style: S.compareTable, role: 'table', 'aria-label': `${name} 行级差异（A 在左，B 在右）` },
+              h(
+                'div',
+                { style: S.compareTableHead, role: 'row' },
+                h('span', { style: S.compareHeadCell, role: 'columnheader' }, 'A 行'),
+                h('span', { style: S.compareHeadCell, role: 'columnheader' }, 'A 输出'),
+                h('span', { style: S.compareHeadCell, role: 'columnheader' }, 'B 行'),
+                h('span', { style: S.compareHeadCell, role: 'columnheader' }, 'B 输出'),
+              ),
+              diff.rows.length === 0
+                ? h('div', { style: { ...S.empty, padding: '8px 10px' } }, '两边都没有输出。')
+                : diff.rows.map((row, index) => {
+                    const changed = row.kind === 'changed'
+                    return h(
+                      'div',
+                      { key: `${name}-${index}`, style: S.compareRow, role: 'row' },
+                      h('span', { style: S.compareLineNo, role: 'cell', 'aria-hidden': 'true' }, row.a ? String(row.a.line) : ''),
+                      h(
+                        'span',
+                        { style: { ...S.compareCell, ...(changed && row.a ? S.compareDel : null) }, role: 'cell' },
+                        h('span', { style: S.compareMark, 'aria-hidden': 'true' }, changed && row.a ? '−' : ''),
+                        h('span', { style: S.compareCellText }, row.a ? row.a.text : ''),
+                      ),
+                      h('span', { style: S.compareLineNo, role: 'cell', 'aria-hidden': 'true' }, row.b ? String(row.b.line) : ''),
+                      h(
+                        'span',
+                        { style: { ...S.compareCell, ...(changed && row.b ? S.compareAdd : null) }, role: 'cell' },
+                        h('span', { style: S.compareMark, 'aria-hidden': 'true' }, changed && row.b ? '+' : ''),
+                        h('span', { style: S.compareCellText }, row.b ? row.b.text : ''),
+                      ),
+                    )
+                  }),
+            ),
+          ),
+        )
+      }
+
+      const unfinished = data
+        ? [data.a?.run, data.b?.run].filter(
+            (run) => run && run.status !== 'exited' && run.status !== 'failed' && run.status !== 'killed',
+          )
+        : []
+
+      let body
+      if (state.phase === 'loading') {
+        body = h('div', { style: S.empty }, '正在读取两条运行的日志…')
+      } else if (state.phase === 'error') {
+        body = h(
+          'div',
+          { style: { ...S.error, margin: 0 } },
+          state.error || '对比失败',
+          h(
+            'div',
+            { style: { marginTop: 8 } },
+            h(
+              'button',
+              { type: 'button', style: { ...S.button, ...S.smallButton }, onClick: () => onRetry(state.a, state.b) },
+              '重试',
+            ),
+          ),
+        )
+      } else if (data) {
+        const blocks = []
+        if (unfinished.length > 0) {
+          blocks.push(
+            h(
+              'div',
+              {
+                key: 'live',
+                style: { ...S.compareNotice, border: '1px solid rgba(186,132,0,0.35)', borderRadius: 6, padding: '6px 10px' },
+              },
+              '有运行尚未结束，当前对比的是眼下的日志。',
+            ),
+          )
+        }
+        blocks.push(renderMetaSection(), renderArgvSection(), renderDiffSection('stdout', stdoutDiff), renderDiffSection('stderr', stderrDiff))
+        body = blocks
+      }
+
+      return h(
+        'div',
+        {
+          style: S.compareOverlay,
+          onMouseDown: (event) => {
+            if (event.target === event.currentTarget) onClose()
+          },
+        },
+        h(
+          'div',
+          {
+            ref: drawerRef,
+            style: narrow ? { ...S.compareDrawer, width: '100vw' } : S.compareDrawer,
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '运行对比',
+          },
+          h(
+            'div',
+            { style: S.compareHead },
+            h('strong', null, '运行对比'),
+            h('span', { style: { ...S.pill, ...S.pillAccent } }, '只读'),
+            h('span', { style: S.compareRunId }, `A · ${state.a ?? ''}`),
+            h('span', { style: S.hint }, '↔'),
+            h('span', { style: S.compareRunId }, `B · ${state.b ?? ''}`),
+            h('div', { style: S.grow }),
+            h(
+              'button',
+              { ref: closeRef, type: 'button', style: { ...S.button, ...S.smallButton }, onClick: onClose },
+              '关闭',
+            ),
+          ),
+          h('div', { style: S.compareBody }, body),
+        ),
+      )
+    }
+
     /** 单个参数控件：7 种类型各走各的分支，值统一由父组件按参数名收集。 */
     function ParamField({ param, value, error, onChange, disabled = false }) {
       const label = param.label || param.name
@@ -1217,6 +1826,9 @@ window.__ModuleLoader__.load({
       const [narrow, setNarrow] = useState(false)
       const [drawerOpen, setDrawerOpen] = useState(false)
       const [diagnostic, setDiagnostic] = useState(null)
+      const [compareSelecting, setCompareSelecting] = useState(false)
+      const [compareIds, setCompareIds] = useState([])
+      const [compareView, setCompareView] = useState(null)
       const abortRef = useRef(null)
       const outputRef = useRef(null)
       const stickRef = useRef(true)
@@ -1236,6 +1848,7 @@ window.__ModuleLoader__.load({
       const diagnosticSeqRef = useRef(0)
       const diagnosticTextRef = useRef(null)
       const lineRefs = useRef(new Map())
+      const compareSeqRef = useRef(0)
 
       const selected = useMemo(() => scripts.find((script) => script.id === selectedId) ?? null, [scripts, selectedId])
       selectedRef.current = selected
@@ -1497,6 +2110,10 @@ window.__ModuleLoader__.load({
         setOutput(EMPTY_OUTPUT)
         diagnosticSeqRef.current += 1
         setDiagnostic(null)
+        compareSeqRef.current += 1
+        setCompareSelecting(false)
+        setCompareIds([])
+        setCompareView(null)
         let cancelled = false
         loadHistory(scriptId).then((rows) => {
           if (cancelled || !scriptId) return
@@ -1676,6 +2293,37 @@ window.__ModuleLoader__.load({
         [stopStream, watch],
       )
 
+      const closeCompare = useCallback(() => {
+        compareSeqRef.current += 1
+        setCompareView(null)
+      }, [])
+
+      const openCompare = useCallback(async (a, b) => {
+        const seq = ++compareSeqRef.current
+        setCompareView({ a, b, phase: 'loading', data: null, error: '' })
+        try {
+          const data = await api(`/run/compare?a=${encodeURIComponent(a)}&b=${encodeURIComponent(b)}`)
+          if (compareSeqRef.current !== seq) return
+          setCompareView({ a, b, phase: 'ready', data, error: '' })
+        } catch (failure) {
+          if (compareSeqRef.current !== seq) return
+          setCompareView({ a, b, phase: 'error', data: null, error: errorText(failure) })
+        }
+      }, [])
+
+      const toggleCompareId = useCallback((runId) => {
+        setCompareIds((current) => {
+          if (current.includes(runId)) return current.filter((id) => id !== runId)
+          if (current.length >= 2) return current
+          return [...current, runId]
+        })
+      }, [])
+
+      useEffect(() => {
+        if (!compareSelecting || compareIds.length !== 2) return
+        openCompare(compareIds[0], compareIds[1])
+      }, [compareIds, compareSelecting, openCompare])
+
       const activeRunId = run?.runId ?? ''
       const active = pickActiveRun(run, history, activeRunId)
       const isActive = busy || active?.status === 'running' || active?.status === 'queued'
@@ -1766,6 +2414,8 @@ window.__ModuleLoader__.load({
         if (typeof window === 'undefined') return undefined
         const onKeyDown = (event) => {
           if (isComposingEvent(event)) return
+          // 对比抽屉打开时它是模态层：App 的快捷键全部让位，Esc / Tab 由 CompareDrawer 自己处理。
+          if (compareView) return
           if (event.key === 'Tab' && narrow && drawerOpen) {
             onDrawerKeyDown(event)
             return
@@ -1801,7 +2451,7 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', onKeyDown)
         return () => window.removeEventListener('keydown', onKeyDown)
-      }, [drawerOpen, editing, enabled, importOpen, isActive, narrow, onDrawerKeyDown, selected, startRun])
+      }, [compareView, drawerOpen, editing, enabled, importOpen, isActive, narrow, onDrawerKeyDown, selected, startRun])
 
       const headerStyle = narrow ? { ...S.header, padding: '8px 10px', gap: 6 } : S.header
       const formGridStyle = narrow ? { ...S.formGrid, gridTemplateColumns: '1fr' } : S.formGrid
@@ -2278,8 +2928,43 @@ window.__ModuleLoader__.load({
                     { style: historyWrapStyle },
                     h(
                       'div',
-                      { style: historyHeadStyle },
+                      { style: compareSelecting ? { ...historyHeadStyle, flexWrap: 'wrap', rowGap: 4 } : historyHeadStyle },
                       h('span', null, '历史'),
+                      compareSelecting
+                        ? h('span', { style: S.hint, 'aria-live': 'polite' }, `已选 ${compareIds.length}/2`)
+                        : null,
+                      compareSelecting && compareIds.length > 0
+                        ? h(
+                            'button',
+                            { type: 'button', style: { ...S.button, ...S.smallButton }, onClick: () => setCompareIds([]) },
+                            '清空',
+                          )
+                        : null,
+                      compareSelecting && compareIds.length === 2
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              style: { ...S.button, ...S.smallButton, ...S.primary },
+                              onClick: () => openCompare(compareIds[0], compareIds[1]),
+                            },
+                            '对比',
+                          )
+                        : null,
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          style: { ...S.button, ...S.smallButton },
+                          onClick: () => {
+                            setCompareIds([])
+                            setCompareSelecting((on) => !on)
+                          },
+                          title: compareSelecting ? '退出对比选择' : '从历史里选两条运行做对比',
+                          'aria-pressed': compareSelecting ? 'true' : 'false',
+                        },
+                        compareSelecting ? '取消' : '对比',
+                      ),
                       h('div', { style: S.grow }),
                       h('button', { type: 'button', style: { ...S.button, padding: '2px 8px' }, onClick: () => loadHistory(selected.id) }, '刷新'),
                     ),
@@ -2288,27 +2973,55 @@ window.__ModuleLoader__.load({
                       { style: S.historyList },
                       history.length === 0
                         ? h('div', { style: { ...S.empty, padding: '6px 8px' } }, '还没有运行记录。')
-                        : history.map((item) =>
-                            h(
+                        : history.map((item) => {
+                            const picked = compareSelecting && compareIds.includes(item.runId)
+                            const blocked = compareSelecting && compareIds.length >= 2 && !picked
+                            return h(
                               'div',
                               {
                                 key: item.runId,
-                                style: { ...S.historyItem, ...(item.runId === activeRunId ? S.scriptItemActive : null) },
-                                onClick: () => replay(item),
+                                style: {
+                                  ...S.historyItem,
+                                  ...(!compareSelecting && item.runId === activeRunId ? S.scriptItemActive : null),
+                                  ...(picked ? S.comparePickedItem : null),
+                                  ...(blocked ? S.compareBlockedItem : null),
+                                },
+                                onClick: () => {
+                                  if (compareSelecting) toggleCompareId(item.runId)
+                                  else replay(item)
+                                },
                                 onKeyDown: (event) => {
                                   if ((event.key === 'Enter' || event.key === ' ') && event.target === event.currentTarget) {
                                     event.preventDefault()
-                                    replay(item)
+                                    if (compareSelecting) toggleCompareId(item.runId)
+                                    else replay(item)
                                   }
                                 },
-                                role: 'button',
+                                role: compareSelecting ? 'checkbox' : 'button',
+                                'aria-checked': compareSelecting ? (picked ? 'true' : 'false') : undefined,
                                 tabIndex: 0,
-                                title: (item.argv ?? []).join(' '),
+                                title: compareSelecting
+                                  ? blocked
+                                    ? '已选两条，先取消一条再选'
+                                    : picked
+                                      ? '再次点击取消选择'
+                                      : '选入对比（只能选同一条脚本下的两条 run）'
+                                  : (item.argv ?? []).join(' '),
                               },
+                              compareSelecting
+                                ? h(
+                                    'span',
+                                    {
+                                      style: { flex: '0 0 auto', fontSize: 12, opacity: blocked ? 0.4 : 0.9 },
+                                      'aria-hidden': 'true',
+                                    },
+                                    picked ? '☑' : '☐',
+                                  )
+                                : null,
                               h('span', { style: { opacity: 0.6, flex: '0 0 auto' } }, formatTime(item.startedAt || item.queuedAt)),
                               h('span', { style: { flex: '1 1 auto', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, item.scriptName || item.scriptId || item.runId),
                               h('span', { style: { flex: '0 0 auto', opacity: 0.7 } }, statusLabel(item)),
-                              item.values && Object.keys(item.values).length > 0
+                              !compareSelecting && item.values && Object.keys(item.values).length > 0
                                 ? h(
                                     'button',
                                     {
@@ -2325,8 +3038,8 @@ window.__ModuleLoader__.load({
                                   )
                                 : null,
                               h('span', { style: { flex: '0 0 auto', opacity: 0.55, minWidth: 42, textAlign: 'right' } }, formatDuration(item.durationMs)),
-                            ),
-                          ),
+                            )
+                          }),
                     ),
                   ),
                 )
@@ -2353,6 +3066,14 @@ window.__ModuleLoader__.load({
                   await loadScripts(false)
                 }
               },
+            })
+          : null,
+        compareView
+          ? h(CompareDrawer, {
+              state: compareView,
+              narrow,
+              onClose: closeCompare,
+              onRetry: openCompare,
             })
           : null,
       )
@@ -2391,6 +3112,10 @@ window.__ModuleLoader__.load({
         readRunTails,
         compileDiagnostic,
         copyDiagnosticText,
+        splitLogLines,
+        diffLines,
+        diffArgv,
+        compareRunFields,
       },
       apply(ctx) {
         ctx.slots.inject('sidebar.panellist', () =>

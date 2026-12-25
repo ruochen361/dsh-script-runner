@@ -6,6 +6,7 @@
  *   POST /dsh-script-runner/run
  *   GET  /dsh-script-runner/runs
  *   GET  /dsh-script-runner/run?id=
+ *   GET  /dsh-script-runner/run/compare?a=&b=
  *   POST /dsh-script-runner/kill
  *   GET  /dsh-script-runner/stream?runId=&from=
  *
@@ -41,6 +42,7 @@ const TOOL_TAIL_DEFAULT = 4 * 1024
 const TOOL_READ_DEFAULT = 16 * 1024
 const TOOL_BYTES_MAX = 64 * 1024
 const TOOL_RUN_WAIT_MS = 120_000
+const COMPARE_STREAM_BYTES = 1024 * 1024
 
 function dataRoot() {
   const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -208,6 +210,44 @@ async function readTailBytes(file, maxBytes) {
     let start = 0
     while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) start += 1
     return buffer.subarray(start, bytesRead).toString('utf8')
+  } finally {
+    await handle.close()
+  }
+}
+
+/**
+ * 对比用的日志尾部：至多 maxBytes 字节，超出时标注 truncated。
+ * 截断起点落在行中间就丢到下一行行首（不返回半行）；单行本身超限时从 UTF-8 字符边界开始。
+ * 日志不存在（排队中或已被清理）按空文件处理。
+ */
+async function readCompareLog(file, maxBytes = COMPARE_STREAM_BYTES) {
+  let handle
+  try {
+    handle = await open(file, 'r')
+  } catch (error) {
+    if (error.code === 'ENOENT') return { text: '', totalBytes: 0, truncated: false }
+    throw error
+  }
+  try {
+    const info = await handle.stat()
+    const truncated = info.size > maxBytes
+    if (info.size <= 0) return { text: '', totalBytes: info.size, truncated: false }
+    const length = Math.min(maxBytes, info.size)
+    const from = info.size - length
+    // 多读一个字节，用来判断起点是不是已经在行首（前一个字节是 \n）。
+    const readFrom = truncated ? from - 1 : from
+    const buffer = Buffer.alloc(info.size - readFrom)
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, readFrom)
+    let start = truncated ? 1 : 0
+    if (truncated) {
+      if (buffer[0] !== 0x0a) {
+        while (start < bytesRead && (buffer[start] & 0xc0) === 0x80) start += 1
+        const newline = buffer.subarray(start, bytesRead).indexOf(0x0a)
+        if (newline >= 0) start = start + newline + 1
+      }
+    }
+    const text = buffer.subarray(start, bytesRead).toString('utf8')
+    return { text, totalBytes: info.size, truncated }
   } finally {
     await handle.close()
   }
@@ -407,6 +447,37 @@ export function apply(ctx) {
       const meta = runs.get(id)
       if (!meta) throw new HttpError(404, 'unknown_run', `未知运行记录：${id}`)
       sendJson(res, 200, { run: meta })
+    } catch (error) {
+      sendError(res, error)
+    }
+  }
+
+  const compareHandler = async (req, res) => {
+    try {
+      if (req.method !== 'GET') return methodNotAllowed(res, ['GET'])
+      const { manager: runs } = await requireLoaded()
+      const query = queryOf(req)
+      const aId = query.get('a')
+      const bId = query.get('b')
+      if (!aId || !bId) throw new HttpError(400, 'invalid_params', '需要 a 与 b 两条 runId')
+      const a = runs.get(aId)
+      if (!a) throw new HttpError(404, 'unknown_run', `未知运行记录：${aId}`)
+      const b = runs.get(bId)
+      if (!b) throw new HttpError(404, 'unknown_run', `未知运行记录：${bId}`)
+      if (a.scriptId !== b.scriptId) {
+        throw new HttpError(400, 'script_mismatch', `只能对比同一个脚本的运行（a: ${a.scriptId}，b: ${b.scriptId}）`)
+      }
+      const [aOut, aErr, bOut, bErr] = await Promise.all([
+        readCompareLog(path.join(runs.runDir(a.runId), 'stdout.log')),
+        readCompareLog(path.join(runs.runDir(a.runId), 'stderr.log')),
+        readCompareLog(path.join(runs.runDir(b.runId), 'stdout.log')),
+        readCompareLog(path.join(runs.runDir(b.runId), 'stderr.log')),
+      ])
+      sendJson(res, 200, {
+        a: { run: a, logs: { stdout: aOut, stderr: aErr } },
+        b: { run: b, logs: { stdout: bOut, stderr: bErr } },
+        limitBytes: COMPARE_STREAM_BYTES,
+      })
     } catch (error) {
       sendError(res, error)
     }
@@ -1118,6 +1189,7 @@ export function apply(ctx) {
       ['/dsh-script-runner/import/scan', scanHandler],
       ['/dsh-script-runner/import/add', importAddHandler],
       ['/dsh-script-runner/run', runHandler],
+      ['/dsh-script-runner/run/compare', compareHandler],
       ['/dsh-script-runner/runs', runsHandler],
       ['/dsh-script-runner/kill', killHandler],
       ['/dsh-script-runner/stream', streamHandler],
@@ -1160,6 +1232,6 @@ export function apply(ctx) {
 
   return {
     // 给测试留一个稳定的内部入口；页面/Agent 不走这里。
-    __test: { bootstrap, cleanEnv, cutUtf8 },
+    __test: { bootstrap, cleanEnv, cutUtf8, readCompareLog },
   }
 }

@@ -241,6 +241,7 @@ argv.push(...positional.sort(by position).map(x => x.value))
 | POST | `/dsh-script-runner/run` | `{ scriptId, values }` | `{ runId, argv, startedAt }` |
 | GET | `/dsh-script-runner/runs` | `?limit=50&scriptId=&before=` | `{ runs: RunMeta[] }`（`before` 取上一页最旧一条的 `queuedAt`；历史会插入新条目，不能用 offset） |
 | GET | `/dsh-script-runner/run` | `?id=` | `{ run: RunMeta }`（同一路径 POST 是起运行） |
+| GET | `/dsh-script-runner/run/compare` | `?a=&b=` | `{ a: { run, logs }, b: { run, logs }, limitBytes }`（见 §4.11） |
 | POST | `/dsh-script-runner/kill` | `{ runId }` | `{ ok: true, status }` |
 | GET | `/dsh-script-runner/stream` | `?runId=&from=` | `text/event-stream` |
 | POST | `/dsh-script-runner/scripts/save` | `{ revision, script }` | `{ revision, script, warnings }` |
@@ -268,6 +269,7 @@ argv.push(...positional.sort(by position).map(x => x.value))
 | 409 | `run_not_running` | kill 一个已结束的 run |
 | 409 | `bad_cwd` | 脚本的 `cwd` 不存在或不可读，起进程前就拦 |
 | 409 | `id_taken` | `script_add` 显式给的 id 已被占用 |
+| 400 | `script_mismatch` | `/run/compare` 的两条 run 不属于同一 `scriptId` |
 | 415 | `unsupported_media_type` | POST 的 content-type 不是 `application/json` |
 | 429 | `too_many_runs` | 并发 2 已满且队列 8 已满 |
 | 503 | `disabled` | 配置里 `enabled=false` |
@@ -396,6 +398,14 @@ queued ──start──> running ──exit──────> exited
 - **只读模式**：`enabled=false` 时仍可生成（只走 GET 路由）。
 - **竞态与清理**：生成中用 `diagnosticSeqRef` 序号丢弃过期结果；切换选中脚本、开始运行、重放都会递增序号并清空面板。面板只在 `diagnostic.runId === active.runId` 时显示。
 - **测试钩子**：`__test` 暴露 `isDiagnosableRun` / `diagnosticOffsets` / `buildDiagnosticText` / `readRunTails` / `compileDiagnostic` / `copyDiagnosticText`。
+
+### 4.11 两次 run 对比（R1.2）
+
+- **只读路由**：`GET /run/compare?a=<runId>&b=<runId>`。缺参数 `400 invalid_params`；任一条不存在 `404 unknown_run`（message 带 runId）；两条的 `meta.scriptId` 不同时 `400 script_mismatch`（message 给出两边的 scriptId，只支持同一脚本内的对比）。`enabled=false` 时仍可读（纯 GET）；不写任何文件、不改 `RunMeta`、不需要新存储。
+- **响应**：`{ a: { run: RunMeta, logs: { stdout: LogTail, stderr: LogTail } }, b: { ... }, limitBytes }`，其中 `LogTail = { text, totalBytes, truncated }`。`text` 是每条流**末尾**至多 `COMPARE_STREAM_BYTES = 1 MiB`（按 UTF-8 字节）的日志；`totalBytes` 是文件实际大小；`truncated` 表示文件更大、只取了尾部。起点落在行中时丢到下一行行首（不返回半行）；找不到换行（单行超限）时从 UTF-8 字符边界开始。日志不存在（排队/被清理）给空串、0、false。四条流并行读，响应体最多约 4 MiB。同一 runId 对比自己合法（零差异）。
+- **客户端行级 diff**：`diffLines(aText, bText, { maxLines = COMPARE_TAIL_LINES })` 是纯函数（`__test` 暴露）。先把 CRLF 归一为 LF 再切行，每边只取**末尾** `COMPARE_TAIL_LINES = 1000` 行参与比较；返回的 `rows`（`same` / `changed`，每行带 A/B 行号与文本，变化行的缺失一侧为 `null`）、`stats`、`equal`、`truncated`、`omitted`、`totalLines` 标明是否因尾部行数上限省略。算法先剪公共前后缀，再对有界的中段做 LCS DP（m,n ≤ 1000，最坏 4 MB Int32Array）；加上服务端每流 ≤ 1 MiB 的截断，16 MiB 日志也不会把整份内容送进页面或做无界 diff。相同输出 `added = removed = 0` → `equal: true`。
+- **呈现**：历史头部「对比」进入选择模式，勾选两条 run 后打开右侧只读对比抽屉。并排展示 A/B 的 `status` / `exitCode` / `reason` / 耗时 / 字节数与 `argv` token 差异（不同项高亮）；stdout / stderr 各自做并排行级 diff：仅 A 有的行（删除）标红、仅 B 有的行（新增）标绿，同位置替换两边分别红/绿并配 `-` / `+` 标记，相同行不高亮。每块附差异计数；服务端截断（>1 MiB/流）或客户端省略（>1000 行）都有明确提示；两边输出都相同要显示「零差异」。查询失败展示服务端可读 message；对比不改当前输出、运行状态与历史，也不改动任何运行记录。
+- **测试钩子**：`__test` 暴露 `diffLines` / `diffArgv` / `compareRunFields` / `splitLogLines`。
 
 ## 5. 已查证事实（DSH 0.2.3-alpha.2）
 

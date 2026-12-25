@@ -188,6 +188,30 @@ async function call(routes, pathname, options = {}) {
   return res
 }
 
+async function waitForTerminal(routes, runId, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  let last = null
+  for (;;) {
+    const detail = await call(routes, '/dsh-script-runner/run', { url: `/dsh-script-runner/run?id=${runId}` })
+    last = detail.json?.run
+    if (last && ['exited', 'failed', 'killed'].includes(last.status)) return last
+    if (Date.now() > deadline) throw new Error(`run ${runId} 未在 ${timeoutMs}ms 内结束：${last?.status}`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+
+async function startRun(routes, scriptId) {
+  const started = await call(routes, '/dsh-script-runner/run', {
+    method: 'POST',
+    url: '/dsh-script-runner/run',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scriptId }),
+  })
+  assert.equal(started.statusCode, 202)
+  await waitForTerminal(routes, started.json.runId)
+  return started.json.runId
+}
+
 test('路由: 清单、audience 过滤与问题透出', async () => {
   const { routes } = await setup()
   const page = await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts?audience=page' })
@@ -446,6 +470,111 @@ test('路由: 页面刷新设置后按开关摘挂工具', async () => {
   assert.ok(tools.has('script_read'))
   assert.equal(tools.has('script_run'), false)
   assert.equal(tools.has('script_add'), false)
+
+  await rm(home, { recursive: true, force: true })
+})
+
+test('R1.2 对比: 返回两条 run 的 meta 与完整日志，校验参数且不写运行数据', async () => {
+  const { routes, dataDir, home } = await setup()
+  const first = await startRun(routes, 'multi')
+  const second = await startRun(routes, 'multi')
+  // 终态在 writeMeta 之前就已写入内存；稍等落盘后再取快照，确保之后确实没有被改动。
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  const metaFile = path.join(dataDir, 'runs', first, 'meta.json')
+  const before = await readFile(metaFile, 'utf8')
+
+  const compared = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${second}`,
+  })
+  assert.equal(compared.statusCode, 200)
+  assert.equal(compared.json.limitBytes, 1024 * 1024)
+  assert.equal(compared.json.a.run.runId, first)
+  assert.equal(compared.json.b.run.runId, second)
+  assert.equal(compared.json.a.logs.stdout.truncated, false)
+  assert.equal(compared.json.a.logs.stdout.totalBytes, compared.json.a.run.bytes.stdout)
+  assert.match(compared.json.a.logs.stdout.text, /line-one\nline-two\nline-three/)
+  assert.equal(compared.json.a.logs.stderr.text, '')
+  assert.equal(compared.json.a.logs.stderr.totalBytes, 0)
+  assert.equal(compared.json.b.logs.stderr.truncated, false)
+
+  assert.equal(await readFile(metaFile, 'utf8'), before)
+  const again = await call(routes, '/dsh-script-runner/run', { url: `/dsh-script-runner/run?id=${first}` })
+  assert.equal(again.statusCode, 200)
+  assert.equal(again.json.run.status, 'exited')
+
+  const same = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${first}`,
+  })
+  assert.equal(same.statusCode, 200)
+  assert.equal(same.json.a.logs.stdout.text, same.json.b.logs.stdout.text)
+
+  const missing = await call(routes, '/dsh-script-runner/run/compare', { url: '/dsh-script-runner/run/compare?b=x' })
+  assert.equal(missing.statusCode, 400)
+  assert.equal(missing.json.error, 'invalid_params')
+
+  const unknown = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=r-nope`,
+  })
+  assert.equal(unknown.statusCode, 404)
+  assert.equal(unknown.json.error, 'unknown_run')
+  assert.match(unknown.json.message, /r-nope/)
+
+  const wrongMethod = await call(routes, '/dsh-script-runner/run/compare', {
+    method: 'POST',
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${second}`,
+  })
+  assert.equal(wrongMethod.statusCode, 405)
+  assert.equal(wrongMethod.headers.allow, 'GET')
+
+  // 日志文件被清走（或还在排队）按空日志处理，不报错。
+  await rm(path.join(dataDir, 'runs', second, 'stderr.log'), { force: true })
+  const noLog = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${second}`,
+  })
+  assert.equal(noLog.statusCode, 200)
+  assert.deepEqual(noLog.json.b.logs.stderr, { text: '', totalBytes: 0, truncated: false })
+
+  const other = await startRun(routes, 'hello')
+  const cross = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${other}`,
+  })
+  assert.equal(cross.statusCode, 400)
+  assert.equal(cross.json.error, 'script_mismatch')
+  assert.match(cross.json.message, /multi/)
+  assert.match(cross.json.message, /hello/)
+
+  // enabled=false 只读时，对比仍可读。
+  await writeFile(path.join(dataDir, 'settings.json'), JSON.stringify({ enabled: false }), 'utf8')
+  await call(routes, '/dsh-script-runner/scripts', { url: '/dsh-script-runner/scripts' })
+  const readOnly = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${second}`,
+  })
+  assert.equal(readOnly.statusCode, 200)
+
+  await rm(home, { recursive: true, force: true })
+})
+
+test('R1.2 对比: 单流超过 1 MiB 只返回行首对齐的尾部并标注 truncated', async () => {
+  const { routes, dataDir, home } = await setup()
+  const first = await startRun(routes, 'multi')
+  const second = await startRun(routes, 'multi')
+  const bigLines = Array.from({ length: 12000 }, (_, index) => `big-${index} ${'x'.repeat(120)}`)
+  await writeFile(path.join(dataDir, 'runs', first, 'stdout.log'), `${bigLines.join('\n')}\n`, 'utf8')
+
+  const compared = await call(routes, '/dsh-script-runner/run/compare', {
+    url: `/dsh-script-runner/run/compare?a=${first}&b=${second}`,
+  })
+  assert.equal(compared.statusCode, 200)
+  const tail = compared.json.a.logs.stdout
+  assert.equal(tail.truncated, true)
+  assert.ok(tail.totalBytes > 1024 * 1024)
+  assert.ok(Buffer.byteLength(tail.text, 'utf8') <= 1024 * 1024)
+  assert.ok(tail.text.length < tail.totalBytes)
+  assert.equal(tail.text.includes('\uFFFD'), false)
+  const lines = tail.text.split('\n')
+  assert.ok(bigLines.includes(lines[0]), `首行应是完整的一行，实际：${JSON.stringify(lines[0].slice(0, 40))}`)
+  assert.equal(lines[lines.length - 2], bigLines[bigLines.length - 1])
+  assert.equal(compared.json.b.logs.stdout.truncated, false)
 
   await rm(home, { recursive: true, force: true })
 })
